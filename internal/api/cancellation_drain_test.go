@@ -389,16 +389,25 @@ func TestCancellationDrainDoesNotSubmitAfterCancelledWebsocketSetup(t *testing.T
 	}
 	req.Header.Set("Authorization", "Bearer "+h.key)
 	req.Header.Set("Content-Type", "application/json")
-	clientDone := make(chan struct{})
+	clientDone := make(chan error, 1)
 	go func() {
-		defer close(clientDone)
-		if resp, err := http.DefaultClient.Do(req); err == nil {
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
 			_ = resp.Body.Close()
+			err = fmt.Errorf("gateway returned HTTP %s before setup cancellation", resp.Status)
 		}
+		clientDone <- err
 	}()
+	// Cold rule loading and request preparation happen before the handshake.
+	// They use the normal fixture setup budget; the cancellation deadline starts
+	// only after the backend confirms setup has begun.
+	setupTimer := time.NewTimer(unifiedRulesSetupTimeout)
+	defer setupTimer.Stop()
 	select {
 	case <-started:
-	case <-time.After(3 * time.Second):
+	case err := <-clientDone:
+		t.Fatalf("client returned before upstream WebSocket setup: %v", err)
+	case <-setupTimer.C:
 		t.Fatal("upstream WebSocket setup did not begin")
 	}
 	cancel()

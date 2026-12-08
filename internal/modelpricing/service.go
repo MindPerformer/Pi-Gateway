@@ -33,6 +33,7 @@ type Service struct {
 	mu           sync.Mutex
 	state        *state
 	snapshot     atomic.Pointer[pricing.Snapshot]
+	apiSnapshot  atomic.Pointer[pricing.Snapshot]
 	historyLimit int
 	runLimit     int
 	versionLimit int
@@ -76,6 +77,12 @@ func New(ctx context.Context, st *store.Store, opts Options) (*Service, error) {
 		return nil, err
 	}
 	s.snapshot.Store(snap)
+	api, err := buildAPISnapshot(data)
+	if err != nil {
+		return nil, err
+	}
+	s.apiSnapshot.Store(api)
+	st.SetUsagePricing(s.UsagePricing)
 	return s, nil
 }
 func (s *Service) Snapshot() *pricing.Snapshot { return s.snapshot.Load() }
@@ -98,6 +105,10 @@ func (s *Service) WithRevision(expected int64, use func() error) error {
 func (s *Service) Start(ctx context.Context) {
 	s.start.Do(func() {
 		go func() {
+			if err := s.ensureMakerSource(ctx); err != nil {
+				s.logger.Warn("maker pricing catalog setup failed", "error", err)
+			}
+			s.refreshDue(ctx)
 			ticker := time.NewTicker(time.Minute)
 			defer ticker.Stop()
 			for {
@@ -181,6 +192,7 @@ func decodeState(r *store.PricingRecords) (*state, error) {
 	}
 	sort.Slice(d.Runs, func(i, j int) bool { return d.Runs[i].CreatedAt < d.Runs[j].CreatedAt })
 	sort.Slice(d.History, func(i, j int) bool { return d.History[i].Revision < d.History[j].Revision })
+	migrateMakerQuotes(d)
 	return d, nil
 }
 func copyState(d *state) *state {
@@ -202,6 +214,9 @@ func modelRecord(d *state, id string) *modelState {
 	}
 	if m.External == nil {
 		m.External = map[string]pricing.ModelPrice{}
+	}
+	if m.MakerQuotes == nil {
+		m.MakerQuotes = map[string]makerQuote{}
 	}
 	return m
 }
@@ -327,15 +342,19 @@ func (s *Service) mutate(ctx context.Context, expected int64, action string, fn 
 	if len(d.Models) > MaxModels {
 		return s.state.Revision, fmt.Errorf("too many models")
 	}
-	snap, err := buildSnapshot(d)
-	if err != nil {
-		return s.state.Revision, err
-	}
 	if len(d.History) > s.historyLimit {
 		d.History = d.History[len(d.History)-s.historyLimit:]
 	}
 	if len(d.Runs) > s.runLimit {
 		d.Runs = d.Runs[len(d.Runs)-s.runLimit:]
+	}
+	snap, err := buildSnapshot(d)
+	if err != nil {
+		return s.state.Revision, err
+	}
+	api, err := buildAPISnapshot(d)
+	if err != nil {
+		return s.state.Revision, err
 	}
 	d.Versions[fmt.Sprintf("%020d", d.Revision)] = encode(snap.Models())
 	if len(d.Versions) > s.versionLimit {
@@ -355,6 +374,9 @@ func (s *Service) mutate(ctx context.Context, expected int64, action string, fn 
 					if current, e := buildSnapshot(fresh); e == nil {
 						s.state = fresh
 						s.snapshot.Store(current)
+						if api, e := buildAPISnapshot(fresh); e == nil {
+							s.apiSnapshot.Store(api)
+						}
 
 					}
 				}
@@ -364,6 +386,7 @@ func (s *Service) mutate(ctx context.Context, expected int64, action string, fn 
 	}
 	s.state = d
 	s.snapshot.Store(snap)
+	s.apiSnapshot.Store(api)
 	return d.Revision, nil
 }
 func addHistory(d *state, actor, action, model string, before, after *pricing.ModelPrice) {

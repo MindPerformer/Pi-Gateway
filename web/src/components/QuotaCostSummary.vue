@@ -3,16 +3,23 @@ import type { AccountUsageCost, QuotaWindowCost } from '../api/types'
 import { money } from '../api/stats-format'
 import { useI18n } from '../i18n'
 import { formatTime } from '../stores/ui'
+import { useQuotaCostBasis } from '../stores/quota-cost'
 import { computed } from 'vue'
 
 const props = defineProps<{ usage: AccountUsageCost | null | undefined; windowCost?: QuotaWindowCost; compact?: boolean; cycleLabel?: string }>()
 const { t } = useI18n()
+const { basis } = useQuotaCostBasis()
 const unknown = computed(() => !!props.windowCost?.unknown || (!!props.usage?.unpriced_requests && !props.usage.priced_requests && !props.usage.repriced_requests))
-const partial = computed(() => !!props.windowCost?.partial || !!props.usage?.unpriced_requests)
-const recorded = computed(() => props.usage && !unknown.value ? props.usage.cost_micros / 1e6 : null)
-const estimated = computed(() => unknown.value ? null : props.windowCost?.estimated_total_usd)
-const remaining = computed(() => unknown.value ? null : props.windowCost?.estimated_remaining_usd)
-const repriced = computed(() => props.usage?.repriced_requests ? t('pricing.repricedSummary', {count: props.usage.repriced_requests, amount: money((props.usage.repriced_cost_micros ?? 0) / 1e6)}) : '')
+const recorded = computed(() => {
+ if (!props.usage || unknown.value) return null
+ const micros = basis.value === 'base' ? props.usage.base_cost_micros : props.usage.cost_micros
+ return micros == null ? null : micros / 1e6
+})
+const estimateAvailable = computed(() => !unknown.value || props.windowCost?.estimate_source === 'history')
+const estimated = computed(() => !estimateAvailable.value ? null : basis.value === 'base' && props.windowCost?.estimated_base_total_usd !== undefined ? props.windowCost.estimated_base_total_usd : props.windowCost?.estimated_total_usd)
+const remaining = computed(() => !estimateAvailable.value ? null : basis.value === 'base' && props.windowCost?.estimated_base_remaining_usd !== undefined ? props.windowCost.estimated_base_remaining_usd : props.windowCost?.estimated_remaining_usd)
+const usedLabel = computed(() => t(basis.value === 'base' ? 'quota.baseUsedShort' : props.windowCost ? 'quota.cycleUsedShort' : 'quota.usedShort'))
+const recordedLabel = computed(() => t(basis.value === 'base' ? (props.windowCost ? 'quota.baseWindowCost' : 'quota.baseRecordedCost') : (props.windowCost ? 'quota.windowCost' : 'quota.recordedCost')))
 function shortMoney(value: number | null | undefined) {
  return money(value == null ? null : Number(value.toFixed(2)))
 }
@@ -23,26 +30,22 @@ const reasons: Record<string, string> = {
 }
 const hint = computed(() => [
  props.cycleLabel,
- `${t(props.windowCost ? 'quota.windowCost' : 'quota.recordedCost')}: ${money(recorded.value)}`,
+ `${recordedLabel.value}: ${money(recorded.value)}`,
  props.windowCost ? `${t('quota.estimatedTotal')}: ${money(estimated.value)}` : '',
  props.windowCost ? `${t('quota.estimatedRemaining')}: ${money(remaining.value)}` : '',
- t('quota.costHint'),
+ t(basis.value === 'base' ? 'quota.baseCostHint' : props.windowCost ? 'quota.windowCostHint' : 'quota.costHint'),
  props.windowCost ? t('quota.costEstimateHint') : '',
  props.windowCost?.as_of ? t('quota.costAsOf', { time: formatTime(props.windowCost.as_of) }) : '',
  props.windowCost?.unavailable_reason && reasons[props.windowCost.unavailable_reason] ? t(reasons[props.windowCost.unavailable_reason]!) : '',
- props.usage?.unpriced_requests ? t('quota.unpricedRequests', { count: props.usage.unpriced_requests }) : '',
- unknown.value ? t('pricing.costUnknown') : partial.value ? t('pricing.costPartial') : '',
- repriced.value,
- repriced.value ? t('pricing.repricedHint') : '',
+ props.windowCost?.estimate_source === 'history' ? t('quota.costHistoryHint') : '',
+ props.windowCost?.estimate_source === 'history' && props.windowCost.previous_at ? t('quota.costHistoryAsOf', {time: formatTime(props.windowCost.previous_at)}) : '',
 ].filter(Boolean).join('\n'))
 </script>
 
 <template>
  <span class="cost-summary" :class="{ compact }" :title="hint">
-  <span class="cost-used">{{ t('quota.usedShort') }} <strong>{{ shortMoney(recorded) }}</strong></span>
+  <span class="cost-used">{{ usedLabel }} <strong>{{ shortMoney(recorded) }}</strong></span>
   <span v-if="windowCost" class="cost-estimate">{{ t('quota.estimateShort') }} <strong>{{ shortMoney(estimated) }}</strong></span>
-  <span v-if="unknown" class="cost-note">{{ t('pricing.costUnknown') }}</span><span v-else-if="partial" class="cost-note">{{ t('pricing.costPartial') }}</span>
-  <span v-if="repriced" class="cost-note" :aria-label="`${repriced}. ${t('pricing.repricedHint')}`">{{ repriced }} · {{ t('pricing.repricedHint') }}</span>
  </span>
 </template>
 
@@ -52,7 +55,6 @@ const hint = computed(() => [
 .cost-summary strong { font-family: var(--font-mono); font-weight: 650; }
 .cost-used { color: var(--color-success); }
 .cost-estimate { color: var(--color-info); }
-.cost-summary > .cost-note { color: var(--color-warn); white-space: normal; font-size: 10px; }
 .compact { gap: 4px 8px; font-size: 10px; }
 .cost-summary:focus-visible { outline: 1px solid var(--color-accent); outline-offset: 3px; border-radius: 3px; }
 </style>

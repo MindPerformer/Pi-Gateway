@@ -1,0 +1,291 @@
+package admin
+
+import (
+	"context"
+	"math"
+	"slices"
+	"time"
+
+	"pi-gateway/internal/quota"
+	"pi-gateway/internal/store"
+)
+
+const quotaSpendHistory = int64(45 * 24 * time.Hour / time.Millisecond)
+
+type quotaSpendCall struct {
+	at, tokens int64
+	cost, base float64
+	priced     bool
+}
+
+type quotaSpendEstimate struct {
+	total, base float64
+	since       int64
+}
+
+// When a gateway joined partway through a long cycle, paired quota readings
+// can still explain the cost of a quota point. Match Magpie's window_spend
+// gates rather than dividing a partial log by the entire used share.
+func (s *Server) tryQuotaSpend(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf, now int64, cost *quotaWindowCost) {
+	if window.LimitID != "codex" || window.WindowSeconds > 0 && window.WindowSeconds <= 18000 ||
+		asOf <= 0 || asOf > now || window.ResetAt > 0 && (window.ResetAt <= asOf || window.ResetAt <= now) ||
+		math.IsNaN(window.UsedPercent) || math.IsInf(window.UsedPercent, 0) || window.UsedPercent < 0 || window.UsedPercent > 100 ||
+		report != nil && report.Error != "" {
+		return
+	}
+	if quotaHasPaidBalance(report) {
+		cost.UnavailableReason = "credits"
+		return
+	}
+	points, err := s.store.QuotaReadings(ctx, accountID, window.LimitID, window.Role, asOf-quotaSpendHistory, asOf)
+	if err != nil {
+		cost.UnavailableReason = "query_failed"
+		return
+	}
+	points = quotaCycleReadings(points, store.QuotaReading{At: asOf, ResetAt: window.ResetAt,
+		WindowSeconds: window.WindowSeconds, UsedPercent: window.UsedPercent})
+	// A stretch during which a separate credit purse was available cannot
+	// establish the rate of included subscription usage.
+	for i := len(points) - 1; i >= 0; i-- {
+		if points[i].HasBalance {
+			points = points[i+1:]
+			break
+		}
+	}
+	if quotaSpendReadingsWhy(points) != "" {
+		return
+	}
+	snapshot := s.quotaPriceSnapshot()
+	var calls []quotaSpendCall
+	var consumed []quotaConsumedCall
+	usage, err := s.store.AccountQuotaUsage(ctx, accountID, store.UsageRange{Start: points[0].At, End: asOf}, asOf,
+		func(record store.UsageRecord) (int64, int64, bool) {
+			consumed = append(consumed, quotaConsumedCall{at: record.StartedAt, answered: record.StatusCode < 400})
+			amount, base, ok := quotaRecordPrice(snapshot, record)
+			var tokens int64
+			if record.InputTokens != nil {
+				tokens = *record.InputTokens
+				if record.CachedTokens != nil {
+					tokens -= *record.CachedTokens
+				}
+				if record.CacheWriteTokens != nil {
+					tokens -= *record.CacheWriteTokens
+				}
+			}
+			if record.OutputTokens != nil {
+				tokens += *record.OutputTokens
+			}
+			calls = append(calls, quotaSpendCall{at: record.StartedAt, tokens: max(0, tokens), cost: float64(amount) / 1e6, base: float64(base) / 1e6, priced: ok})
+			return amount, base, ok
+		})
+	if err != nil {
+		cost.UnavailableReason = "query_failed"
+		return
+	}
+	mixed, err := s.quotaPaidAfterExhaustion(ctx, accountID, window, report, asOf, consumed)
+	if err != nil {
+		cost.UnavailableReason = "query_failed"
+		return
+	}
+	if mixed {
+		cost.UnavailableReason = "credits"
+		return
+	}
+	estimate, _ := reckonQuotaSpend(points, calls, usage.FirstOwnAt)
+	if estimate == nil {
+		return
+	}
+	setQuotaEstimate(cost, window.UsedPercent, estimate.total, estimate.base)
+	cost.EstimateSource, cost.EstimateMethod, cost.UnavailableReason = "current", "delta", ""
+	if cost.Usage == nil {
+		cost.Usage = &usage.Usage
+		cost.StartAt = estimate.since
+	}
+	// Magpie carries window Holds across resets, not a fitted WindowSpend.
+}
+
+func quotaCycleReadings(points []store.QuotaReading, current store.QuotaReading) []store.QuotaReading {
+	out := make([]store.QuotaReading, 0, len(points)+1)
+	for _, p := range points {
+		if p.At > current.At || p.ResetAt > 0 && p.ResetAt <= p.At {
+			continue
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 || out[len(out)-1].At < current.At {
+		out = append(out, current)
+	}
+	start := 0
+	for i := 1; i < len(out); i++ {
+		if quotaStartsNewCycle(out[i-1], out[i]) {
+			start = i
+		}
+	}
+	return out[start:]
+}
+
+func quotaStartsNewCycle(a, b store.QuotaReading) bool {
+	if a.ResetAt == 0 && b.ResetAt == 0 {
+		return a.UsedPercent-b.UsedPercent > 5
+	}
+	if a.ResetAt == 0 || b.ResetAt == 0 || a.ResetAt <= b.At {
+		return true
+	}
+	const slack = int64(5 * time.Minute / time.Millisecond)
+	moved, elapsed := b.ResetAt-a.ResetAt, b.At-a.At
+	rolling := moved > 0 && math.Abs(float64(moved-elapsed)) <= float64(slack)
+	if !rolling && math.Abs(float64(moved)) <= float64(slack) && a.UsedPercent-b.UsedPercent > 5 {
+		return true
+	}
+	return moved > elapsed+slack || moved < -slack
+}
+
+func quotaSpendReadingsWhy(points []store.QuotaReading) string {
+	if len(points) < 5 {
+		return "few_readings"
+	}
+	var moved float64
+	for i := 1; i < len(points); i++ {
+		moved += max(0, points[i].UsedPercent-points[i-1].UsedPercent)
+	}
+	if moved < 10 {
+		return "small_movement"
+	}
+	return ""
+}
+
+func reckonQuotaSpend(points []store.QuotaReading, calls []quotaSpendCall, firstOwn int64) (*quotaSpendEstimate, string) {
+	if firstOwn == 0 {
+		return nil, "no_usage"
+	}
+	first := slices.IndexFunc(points, func(p store.QuotaReading) bool { return p.At >= firstOwn })
+	if first < 0 {
+		points = nil
+	} else {
+		points = points[first:]
+	}
+	slices.SortFunc(calls, func(a, b quotaSpendCall) int {
+		if a.at < b.at {
+			return -1
+		}
+		if a.at > b.at {
+			return 1
+		}
+		return 0
+	})
+	estimate, why := fitQuotaSpend(points, calls)
+	if why == "" || why == "no_usage" {
+		return estimate, why
+	}
+	for _, b := range quotaSpendBreaks(points, calls) {
+		if tail, no := fitQuotaSpend(points[b:], calls); no == "" {
+			return tail, ""
+		}
+	}
+	return nil, why
+}
+
+func quotaSpendBreaks(points []store.QuotaReading, calls []quotaSpendCall) []int {
+	var out []int
+	var cost float64
+	var tokens int64
+	k := 0
+	for i := 1; i < len(points); i++ {
+		from, to := points[i-1].At, points[i].At
+		for k < len(calls) && calls[k].at <= from {
+			k++
+		}
+		var c float64
+		var tok int64
+		for ; k < len(calls) && calls[k].at <= to; k++ {
+			if calls[k].priced {
+				c += calls[k].cost
+				tok += calls[k].tokens
+			}
+		}
+		if tok > 0 && c > 0 && tokens > 0 && cost > 0 {
+			ratio := (c / float64(tok)) / (cost / float64(tokens))
+			if ratio > 3 || ratio < 1.0/3 {
+				if len(out) == 0 || out[len(out)-1] != i-1 {
+					out = append(out, i-1)
+				}
+				cost, tokens = 0, 0
+			}
+		}
+		cost += c
+		tokens += tok
+		if to-from > int64(24*time.Hour/time.Millisecond) && points[i].UsedPercent <= points[i-1].UsedPercent {
+			out = append(out, i)
+			cost, tokens = 0, 0
+		}
+	}
+	return out
+}
+
+func fitQuotaSpend(points []store.QuotaReading, calls []quotaSpendCall) (*quotaSpendEstimate, string) {
+	if why := quotaSpendReadingsWhy(points); why != "" {
+		return nil, why
+	}
+	var spent, baseSpent, used, outside, carry, carryBase float64
+	var xs, ys []float64
+	any, k := 0, 0
+	for i := 1; i < len(points); i++ {
+		from, to := points[i-1].At, points[i].At
+		for k < len(calls) && calls[k].at <= from {
+			k++
+		}
+		cost, base := carry, carryBase
+		for ; k < len(calls) && calls[k].at <= to; k++ {
+			if !calls[k].priced {
+				return nil, "unpriced"
+			}
+			cost += calls[k].cost
+			base += calls[k].base
+			any++
+		}
+		fell := points[i].UsedPercent - points[i-1].UsedPercent
+		switch {
+		case fell > 0 && cost > 0:
+			spent += cost
+			baseSpent += base
+			used += fell
+			carry, carryBase = 0, 0
+			xs, ys = append(xs, spent), append(ys, used)
+		case fell > 0:
+			outside += fell
+		case cost > 0:
+			carry, carryBase = cost, base
+		}
+	}
+	switch moved := used + outside; {
+	case any == 0:
+		return nil, "no_usage"
+	case moved < 10:
+		return nil, "small_movement"
+	case outside > 0.2*moved:
+		return nil, "outside_usage"
+	case len(xs) < 3:
+		return nil, "few_stretches"
+	}
+	whole := 100 * spent / used
+	var sxy, sxx, sy float64
+	for i := range xs {
+		sxy += xs[i] * ys[i]
+		sxx += xs[i] * xs[i]
+		sy += ys[i]
+	}
+	slope, mean := sxy/sxx, sy/float64(len(ys))
+	var residual, total float64
+	for i := range xs {
+		residual += (ys[i] - slope*xs[i]) * (ys[i] - slope*xs[i])
+		total += (ys[i] - mean) * (ys[i] - mean)
+	}
+	r2 := 1.0
+	if total > 0 {
+		r2 = 1 - residual/total
+	}
+	if r2 < 0.85 || slope <= 0 || math.Abs(100/slope-whole) > 0.3*whole || math.IsNaN(whole) || math.IsInf(whole, 0) {
+		return nil, "unsteady"
+	}
+	return &quotaSpendEstimate{total: whole, base: 100 * baseSpent / used, since: points[0].At}, ""
+}

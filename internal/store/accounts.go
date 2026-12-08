@@ -405,21 +405,28 @@ func (s *Store) SaveAccountQuotaIfCurrent(ctx context.Context, id int64, expecte
 	if strings.TrimSpace(expectedRefresh) == "" {
 		return ErrCodexCredentialChanged
 	}
-	now := NowMS()
-	result, err := s.ExecContext(ctx, `UPDATE accounts SET
+	return s.withTransaction(ctx, nil, func(tx *storeTx) error {
+		now := NowMS()
+		result, err := tx.ExecContext(ctx, `UPDATE accounts SET
 		quota_json=?, quota_updated_at=?, quota_error=?,
 		plan_type=CASE WHEN ?='' THEN plan_type ELSE ? END,
 		updated_at=?
 		WHERE id=? AND codex_refresh_token=?`, snapshotJSON, now, quotaErr, planType, planType, now, id, expectedRefresh)
-	if err != nil {
-		return fmt.Errorf("store: compare-and-swap account quota: %w", err)
-	}
-	if affected, err := result.RowsAffected(); err != nil {
-		return fmt.Errorf("store: compare-and-swap account quota count: %w", err)
-	} else if affected != 1 {
-		return ErrCodexCredentialChanged
-	}
-	return nil
+		if err != nil {
+			return fmt.Errorf("store: compare-and-swap account quota: %w", err)
+		}
+		if affected, err := result.RowsAffected(); err != nil {
+			return fmt.Errorf("store: compare-and-swap account quota count: %w", err)
+		} else if affected != 1 {
+			return ErrCodexCredentialChanged
+		}
+		if quotaErr == "" && json.Valid([]byte(snapshotJSON)) {
+			if err := tx.recordQuotaSnapshotJSON(ctx, id, snapshotJSON); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	})
 }
 
 // GetAccount loads a single account by id.
@@ -672,6 +679,9 @@ func (tx *storeTx) saveCodexCredential(ctx context.Context, id int64, access str
 	if err != nil {
 		return fmt.Errorf("store: save codex credential: %w", err)
 	}
+	if err := tx.clearQuotaHistory(ctx, id); err != nil {
+		return err
+	}
 	if err := clearCodexModelCatalog(ctx, tx, id, true); err != nil {
 		return err
 	}
@@ -705,6 +715,9 @@ func (tx *storeTx) updateCodexCredentialsIfCurrent(ctx context.Context, id int64
 	// Normal token renewal keeps both snapshots and the current generation.
 	// A changed account identity instead requires a new catalog request.
 	if current.CodexAccountID != codexAccountID {
+		if err := tx.clearQuotaHistory(ctx, id); err != nil {
+			return err
+		}
 		if err := clearCodexModelCatalog(ctx, tx, id, true); err != nil {
 			return err
 		}
@@ -727,6 +740,11 @@ func (tx *storeTx) clearCodexCredential(ctx context.Context, id int64) error {
 	}
 	bindingChanged := current.CodexAccessToken != "" || current.CodexRefreshToken != "" ||
 		current.CodexIDToken != "" || current.CodexAccountID != ""
+	if bindingChanged {
+		if err := tx.clearQuotaHistory(ctx, id); err != nil {
+			return err
+		}
+	}
 	if err := clearCodexModelCatalog(ctx, tx, id, bindingChanged); err != nil {
 		return err
 	}
@@ -739,6 +757,8 @@ func (tx *storeTx) deleteAccount(ctx context.Context, id int64) error {
 		`DELETE FROM accounts WHERE id=?`,
 		`DELETE FROM account_group_accounts WHERE account_id=?`,
 		`DELETE FROM account_model_catalog WHERE account_id=?`,
+		`DELETE FROM quota_estimates WHERE account_id=?`,
+		`DELETE FROM quota_readings WHERE account_id=?`,
 	} {
 		res, err := tx.ExecContext(ctx, query, id)
 		if err != nil {

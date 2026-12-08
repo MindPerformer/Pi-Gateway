@@ -133,8 +133,8 @@ func TestWSIdleTimeoutDoesNotFallbackToSSE(t *testing.T) {
 }
 
 func TestWSHandshakeFailurePreservesFailureErrorAndFallbackPolicy(t *testing.T) {
-	for _, transport := range []string{"websocket", "auto"} {
-		for _, status := range []int{200, 302, 400, 401, 403, 404, 426, 429, 500, 502, 503, 599} {
+	for _, transport := range []string{"websocket", "websocket-cached", "auto"} {
+		for _, status := range []int{200, 302, 400, 401, 403, 404, 405, 426, 429, 500, 502, 503, 599} {
 			t.Run(fmt.Sprintf("%s/%d", transport, status), func(t *testing.T) {
 				runWSHandshakeFailurePreservesFailureErrorAndFallbackPolicyCase(t, &transport, &status)
 			})
@@ -227,7 +227,7 @@ func TestWSFallbackRequiresProofRequestNotSent(t *testing.T) {
 		{"unknown-send-state", &transportError{err: connectionError, transport: "websocket"}, false},
 		{"definitely-not-sent", &transportError{err: connectionError, transport: "websocket", requestNotSent: true}, true},
 		{"already-emitted", &transportError{err: connectionError, transport: "websocket", requestNotSent: true, eventsEmitted: true}, false},
-		{"protocol-error", &transportError{err: websocket.ErrBadHandshake, transport: "websocket", requestNotSent: true}, false},
+		{"upgrade-not-supported", &transportError{err: websocket.ErrBadHandshake, transport: "websocket", requestNotSent: true}, true},
 		{"idle-error", &transportError{err: &IdleTimeoutError{Timeout: time.Second}, transport: "websocket", requestNotSent: true}, false},
 		{"cancelled", &transportError{err: context.Canceled, transport: "websocket", requestNotSent: true}, false},
 		{"sse-error", &transportError{err: connectionError, transport: "sse", requestNotSent: true}, false},
@@ -685,7 +685,7 @@ func runWSHandshakeFailurePreservesFailureErrorAndFallbackPolicyCase(t *testing.
 	reportTestFailure(t, handshakes.Load() != 1, func() {
 		t.Fatalf("handshakes=%d want 1", handshakes.Load())
 	})
-	if (*capturedTransport) == "auto" && (*capturedStatus) >= 500 {
+	if (*capturedStatus) != http.StatusFound && (*capturedStatus) != http.StatusUnauthorized && (*capturedStatus) != http.StatusTooManyRequests {
 		reportTestFailure(t, err != nil || posts.Load() != 1 || events != 1 || res == nil || res.FallbackFrom != "websocket" || res.Transport != "sse", func() {
 			t.Fatalf("expected one safe fallback: res=%+v err=%v posts=%d events=%d", res, err, posts.Load(), events)
 		})

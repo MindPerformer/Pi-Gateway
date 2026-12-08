@@ -57,6 +57,7 @@ func (s *Service) DeleteSource(ctx context.Context, expected int64, id string) (
 		delete(d.Sources, id)
 		for _, m := range d.Models {
 			delete(m.External, id)
+			delete(m.MakerQuotes, id)
 			if m.Following == id {
 				m.Following = ""
 			}
@@ -82,7 +83,7 @@ func riskWarnings(before *pricing.ModelPrice, after pricing.ModelPrice) []string
 		return nil
 	}
 	out := []string{}
-	for name, pair := range map[string][2]*pricing.DecimalRates{"standard": {before.Standard, after.Standard}, "flex": {before.Flex, after.Flex}, "fast": {before.Fast, after.Fast}, "long_standard": {before.LongStandard, after.LongStandard}, "long_flex": {before.LongFlex, after.LongFlex}, "long_fast": {before.LongFast, after.LongFast}} {
+	for name, pair := range map[string][2]*pricing.DecimalRates{"standard": {before.Standard, after.Standard}, "flex": {before.Flex, after.Flex}, "fast": {before.Fast, after.Fast}, "ultrafast": {before.Ultrafast, after.Ultrafast}, "long_standard": {before.LongStandard, after.LongStandard}, "long_flex": {before.LongFlex, after.LongFlex}, "long_fast": {before.LongFast, after.LongFast}, "long_ultrafast": {before.LongUltrafast, after.LongUltrafast}} {
 		if pair[0] != nil && pair[1] == nil {
 			out = append(out, "coverage removed: "+name)
 		}
@@ -138,7 +139,9 @@ func makeRun(d *state, source Source, result *fetched) SyncRun {
 		}
 		before := effective(d, m.Model)
 		warnings := append([]string{}, result.Warnings[m.Model]...)
-		warnings = append(warnings, riskWarnings(before, m)...)
+		if source.ID != makerSourceID {
+			warnings = append(warnings, riskWarnings(before, m)...)
+		}
 		sort.Strings(warnings)
 		run.Items = append(run.Items, SyncItem{Model: m.Model, Before: before, After: m, Warnings: warnings, Locked: source.ID != "import" && manualLock(d, m)})
 	}
@@ -207,6 +210,11 @@ func (s *Service) Sync(ctx context.Context, id string) (int64, SyncRun, error) {
 					current.LastModified = result.Modified
 					run = makeRun(d, current, result)
 					current.CandidateCount = len(run.Items)
+					if current.Format == "models_dev" {
+						for _, item := range run.Items {
+							retainMakerQuote(d, current, item.After, run.CreatedAt)
+						}
+					}
 				}
 			}
 			d.Sources[id] = current
@@ -237,7 +245,10 @@ func (s *Service) Sync(ctx context.Context, id string) (int64, SyncRun, error) {
 		s.mu.Lock()
 		for _, item := range run.Items {
 			m := s.state.Models[item.Model]
-			if m != nil && m.Following == id && m.Manual == nil && !m.Blocked && !item.Locked && len(item.Warnings) == 0 {
+			followed := m != nil && m.Following == id
+			makerDefault := id == makerSourceID && (m == nil || m.Following == "")
+			unlocked := m == nil || m.Manual == nil && !m.Blocked
+			if (followed || makerDefault) && unlocked && !item.Locked && len(item.Warnings) == 0 {
 				selected = append(selected, item.Model)
 			}
 		}

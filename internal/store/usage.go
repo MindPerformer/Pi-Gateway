@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -58,6 +59,7 @@ type UsageRange struct{ Start, End int64 }
 // separately so callers never mistake a partial sum for a complete bill.
 type UsageCost struct {
 	CostMicros       int64 `json:"cost_micros"`
+	BaseCostMicros   int64 `json:"base_cost_micros"`
 	PricedRequests   int64 `json:"priced_requests"`
 	UnpricedRequests int64 `json:"unpriced_requests"`
 	RepricedRequests int64 `json:"repriced_requests"`
@@ -67,6 +69,11 @@ type UsageCost struct {
 func (s *Store) AccountUsageCost(ctx context.Context, accountID int64, interval UsageRange, settledBefore int64) (*UsageCost, error) {
 	if accountID <= 0 {
 		return nil, errors.New("store: account usage cost requires a positive account ID")
+	}
+	if price, err := s.currentUsagePricing(ctx); err != nil {
+		return nil, err
+	} else if price != nil {
+		return s.accountCurrentUsageCost(ctx, accountID, interval, settledBefore, price)
 	}
 	where, args := usageWhere(UsageFilter{UsageRange: interval, AccountID: accountID})
 	// Failed attempts that never reached upstream do not represent consumption.
@@ -332,6 +339,11 @@ func (s *Store) UsageSummaryFor(ctx context.Context, f UsageFilter) (*UsageSumma
 	if err != nil {
 		return nil, err
 	}
+	if costs, err := s.currentUsageTotals(ctx, f, func(UsageRecord) string { return "total" }); err != nil {
+		return nil, err
+	} else if costs != nil {
+		u.CostMicros = costs["total"]
+	}
 	return &u, nil
 }
 
@@ -367,7 +379,24 @@ func (s *Store) UsageTrend(ctx context.Context, f UsageFilter, bucket string) ([
 		}
 		out = append(out, b)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	costs, err := s.currentUsageTotals(ctx, f, func(r UsageRecord) string {
+		return strconv.FormatInt(r.StartedAt-((r.StartedAt%size+size)%size), 10)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if costs != nil {
+		for i := range out {
+			out[i].CostMicros = costs[strconv.FormatInt(out[i].BucketStart, 10)]
+		}
+	}
+	return out, nil
 }
 
 func (s *Store) usageDimensions(ctx context.Context, f UsageFilter, kind string) ([]UsageDimension, error) {
@@ -399,7 +428,26 @@ func (s *Store) usageDimensions(ctx context.Context, f UsageFilter, kind string)
 		}
 		out = append(out, d)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	costs, err := s.currentUsageTotals(ctx, f, func(r UsageRecord) string { return usageDimensionKey(kind, r) })
+	if err != nil {
+		return nil, err
+	}
+	if costs != nil {
+		for i := range out {
+			key := out[i].Key
+			if kind != "model" {
+				key = strconv.FormatInt(out[i].ID, 10)
+			}
+			out[i].CostMicros = costs[key]
+		}
+	}
+	return out, nil
 }
 func (s *Store) UsageByModel(ctx context.Context, f UsageFilter) ([]UsageDimension, error) {
 	return s.usageDimensions(ctx, f, "model")

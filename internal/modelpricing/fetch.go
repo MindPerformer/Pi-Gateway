@@ -304,7 +304,7 @@ func missingWarnings(m pricing.ModelPrice) []string {
 	if m.Standard == nil {
 		out = append(out, "standard tier is absent")
 	}
-	for name, r := range map[string]*pricing.DecimalRates{"standard": m.Standard, "flex": m.Flex, "fast": m.Fast, "long_standard": m.LongStandard, "long_flex": m.LongFlex, "long_fast": m.LongFast} {
+	for name, r := range map[string]*pricing.DecimalRates{"standard": m.Standard, "flex": m.Flex, "fast": m.Fast, "ultrafast": m.Ultrafast, "long_standard": m.LongStandard, "long_flex": m.LongFlex, "long_fast": m.LongFast, "long_ultrafast": m.LongUltrafast} {
 		if r == nil {
 			continue
 		}
@@ -317,6 +317,142 @@ func missingWarnings(m pricing.ModelPrice) []string {
 	sort.Strings(out)
 	return out
 }
+
+type modelsDevCost map[string]json.RawMessage
+
+type modelsDevContext struct {
+	above int64
+	rates *pricing.DecimalRates
+}
+
+// models.dev prices and context thresholds are decimal source values. Keep the
+// rates exact through context/service-tier scaling rather than round-trip them
+// through float64. An omitted cache price is zero, as in Magpie's catalog.
+func modelsDevRates(cost modelsDevCost, fallback *pricing.DecimalRates) (*pricing.DecimalRates, error) {
+	rates := &pricing.DecimalRates{CachedInput: "0", CacheWrite: "0"}
+	if fallback != nil {
+		*rates = *fallback
+	}
+	for field, dst := range map[string]*string{"input": &rates.Input, "output": &rates.Output, "cache_read": &rates.CachedInput, "cache_write": &rates.CacheWrite} {
+		value, present := cost[field]
+		if !present || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			continue
+		}
+		var number json.Number
+		if err := json.Unmarshal(value, &number); err != nil {
+			return nil, fmt.Errorf("invalid models.dev cost %s", field)
+		}
+		text := number.String()
+		if len(text) > 80 {
+			return nil, fmt.Errorf("models.dev cost exceeds precision limit")
+		}
+		if i := strings.IndexAny(text, "eE"); i >= 0 {
+			exponent, err := strconv.Atoi(text[i+1:])
+			if err != nil || exponent < -36 || exponent > 36 {
+				return nil, fmt.Errorf("models.dev cost exceeds precision limit")
+			}
+		}
+		rat, ok := new(big.Rat).SetString(text)
+		if !ok || rat.Sign() < 0 {
+			return nil, fmt.Errorf("invalid models.dev cost %s", field)
+		}
+		var err error
+		*dst, err = modelsDevDecimal(rat)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return rates, nil
+}
+
+func modelsDevDecimal(value *big.Rat) (string, error) {
+	text := value.FloatString(18)
+	converted, _ := new(big.Rat).SetString(text)
+	if converted.Cmp(value) != 0 {
+		return "", fmt.Errorf("models.dev cost exceeds exact decimal precision")
+	}
+	return strings.TrimRight(strings.TrimRight(text, "0"), "."), nil
+}
+
+func modelsDevContexts(cost modelsDevCost, base *pricing.DecimalRates) ([]modelsDevContext, []string, error) {
+	var contexts []modelsDevContext
+	warnings := []string{}
+	for field := range cost {
+		switch field {
+		case "input", "output", "cache_read", "cache_write", "tiers", "context_over_200k":
+		default:
+			warnings = append(warnings, "unsupported models.dev cost field: "+field)
+		}
+	}
+	if tiers, present := cost["tiers"]; present {
+		var entries []modelsDevCost
+		if err := json.Unmarshal(tiers, &entries); err != nil {
+			return nil, nil, fmt.Errorf("invalid models.dev context tiers")
+		}
+		for _, entry := range entries {
+			var tier struct {
+				Type string `json:"type"`
+				Size int64  `json:"size"`
+			}
+			if err := json.Unmarshal(entry["tier"], &tier); err != nil || tier.Size <= 0 || tier.Type != "context" {
+				return nil, nil, fmt.Errorf("invalid or unsupported models.dev context tier")
+			}
+			rates, err := modelsDevRates(entry, base)
+			if err != nil {
+				return nil, nil, err
+			}
+			contexts = append(contexts, modelsDevContext{above: tier.Size, rates: rates})
+		}
+	} else if legacy, present := cost["context_over_200k"]; present && !bytes.Equal(bytes.TrimSpace(legacy), []byte("null")) {
+		// Current catalogs also carry this compatibility field beside tiers;
+		// tiers is authoritative (the real boundary may be 272K, not 200K).
+		var entry modelsDevCost
+		if err := json.Unmarshal(legacy, &entry); err != nil {
+			return nil, nil, fmt.Errorf("invalid models.dev legacy context price")
+		}
+		rates, err := modelsDevRates(entry, base)
+		if err != nil {
+			return nil, nil, err
+		}
+		contexts = append(contexts, modelsDevContext{above: 200000, rates: rates})
+	}
+	sort.Slice(contexts, func(i, j int) bool { return contexts[i].above < contexts[j].above })
+	return contexts, warnings, nil
+}
+
+// A mode with no explicit context price inherits the standard context premium,
+// scaled independently for input, cache and output. Modes need not use a single
+// multiplier across all four rates.
+func modelsDevLongRates(base, long, mode *pricing.DecimalRates) (*pricing.DecimalRates, error) {
+	result := &pricing.DecimalRates{}
+	fields := []struct {
+		base, long, mode string
+		dst              *string
+	}{
+		{base.Input, long.Input, mode.Input, &result.Input},
+		{base.Output, long.Output, mode.Output, &result.Output},
+		{base.CachedInput, long.CachedInput, mode.CachedInput, &result.CachedInput},
+		{base.CacheWrite, long.CacheWrite, mode.CacheWrite, &result.CacheWrite},
+	}
+	for _, field := range fields {
+		if field.base == "" || field.long == "" || field.mode == "" {
+			continue
+		}
+		baseRate, _ := new(big.Rat).SetString(field.base)
+		longRate, _ := new(big.Rat).SetString(field.long)
+		modeRate, _ := new(big.Rat).SetString(field.mode)
+		if baseRate.Sign() > 0 {
+			longRate.Mul(longRate, new(big.Rat).Quo(modeRate, baseRate))
+		}
+		var err error
+		*field.dst, err = modelsDevDecimal(longRate)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
 func parseModelsDev(raw []byte) (*fetched, error) {
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &root); err != nil {
@@ -336,11 +472,22 @@ func parseModelsDev(raw []byte) (*fetched, error) {
 		return nil, fmt.Errorf("too many models")
 	}
 	out := &fetched{Models: []pricing.ModelPrice{}, Warnings: map[string][]string{}}
+	seen := map[string]bool{}
 	for id, data := range p.Models {
 		var entry struct {
-			ID   string                     `json:"id"`
-			Name string                     `json:"name"`
-			Cost map[string]json.RawMessage `json:"cost"`
+			ID           string        `json:"id"`
+			Name         string        `json:"name"`
+			Cost         modelsDevCost `json:"cost"`
+			Experimental struct {
+				Modes map[string]struct {
+					Cost     modelsDevCost `json:"cost"`
+					Provider struct {
+						Body struct {
+							ServiceTier string `json:"service_tier"`
+						} `json:"body"`
+					} `json:"provider"`
+				} `json:"modes"`
+			} `json:"experimental"`
 		}
 		if err := json.Unmarshal(data, &entry); err != nil {
 			return nil, err
@@ -351,51 +498,91 @@ func parseModelsDev(raw []byte) (*fetched, error) {
 		if !validModelID(id) {
 			return nil, fmt.Errorf("invalid models.dev model")
 		}
-		r := &pricing.DecimalRates{}
-		warnings := []string{"models.dev does not fully describe gateway tier/context policy; review explicitly"}
-		for field, dst := range map[string]*string{"input": &r.Input, "output": &r.Output, "cache_read": &r.CachedInput, "cache_write": &r.CacheWrite} {
-			v, present := entry.Cost[field]
-			if !present || bytes.Equal(v, []byte("null")) {
+		if seen[id] {
+			return nil, fmt.Errorf("duplicate models.dev model %s", id)
+		}
+		seen[id] = true
+		if entry.Cost == nil {
+			continue
+		}
+		standard, err := modelsDevRates(entry.Cost, nil)
+		if err != nil {
+			return nil, err
+		}
+		contexts, warnings, err := modelsDevContexts(entry.Cost, standard)
+		if err != nil {
+			return nil, err
+		}
+		m := pricing.ModelPrice{Model: id, Name: entry.Name, Standard: standard, ContextMode: "same", ContextComparison: "gt", Source: "external"}
+		if len(contexts) > 0 {
+			m.ContextMode, m.ContextThreshold, m.LongStandard = "custom", contexts[0].above, contexts[0].rates
+		}
+		unsupportedContext := len(contexts) > 1
+		for name, mode := range entry.Experimental.Modes {
+			if mode.Cost == nil {
 				continue
 			}
-			var number json.Number
-			if err := json.Unmarshal(v, &number); err != nil {
-				return nil, fmt.Errorf("invalid models.dev cost %s", field)
+			tier := strings.ToLower(strings.TrimSpace(mode.Provider.Body.ServiceTier))
+			var short, long **pricing.DecimalRates
+			switch tier {
+			case "priority", "fast":
+				short, long = &m.Fast, &m.LongFast
+			case "flex":
+				short, long = &m.Flex, &m.LongFlex
+			case "ultrafast":
+				short, long = &m.Ultrafast, &m.LongUltrafast
+			default:
+				// Reasoning modes, such as Pro, do not select a service tier.
+				continue
 			}
-			text := number.String()
-			if len(text) > 80 {
-				return nil, fmt.Errorf("models.dev cost exceeds precision limit")
+			if *short != nil {
+				return nil, fmt.Errorf("duplicate models.dev service tier %s", tier)
 			}
-			if i := strings.IndexAny(text, "eE"); i >= 0 {
-				exponent, e := strconv.Atoi(text[i+1:])
-				if e != nil || exponent < -36 || exponent > 36 {
-					return nil, fmt.Errorf("models.dev cost exceeds precision limit")
+			*short, err = modelsDevRates(mode.Cost, nil)
+			if err != nil {
+				return nil, err
+			}
+			modeContexts, modeWarnings, err := modelsDevContexts(mode.Cost, *short)
+			if err != nil {
+				return nil, err
+			}
+			for _, warning := range modeWarnings {
+				warnings = append(warnings, name+": "+warning)
+			}
+			if len(modeContexts) > 0 {
+				if m.ContextThreshold == 0 {
+					m.ContextMode, m.ContextThreshold = "custom", modeContexts[0].above
+					m.LongStandard = standard
+				}
+				if len(modeContexts) > 1 || modeContexts[0].above != m.ContextThreshold {
+					unsupportedContext = true
+					if modeContexts[0].above < m.ContextThreshold {
+						m.ContextThreshold = modeContexts[0].above
+					}
+				}
+				*long = modeContexts[0].rates
+			}
+		}
+		if unsupportedContext {
+			// The gateway has one shared context boundary. Do not silently
+			// flatten a future catalog with multiple or tier-specific bands.
+			m.ContextMode = "unpriced"
+			warnings = append(warnings, "multiple models.dev context boundaries require review")
+		} else if m.LongStandard != nil {
+			for _, pair := range [][2]**pricing.DecimalRates{{&m.Flex, &m.LongFlex}, {&m.Fast, &m.LongFast}, {&m.Ultrafast, &m.LongUltrafast}} {
+				if *pair[0] != nil && *pair[1] == nil {
+					*pair[1], err = modelsDevLongRates(standard, m.LongStandard, *pair[0])
+					if err != nil {
+						return nil, err
+					}
 				}
 			}
-			rat, ok := new(big.Rat).SetString(text)
-			if !ok || rat.Sign() < 0 {
-				return nil, fmt.Errorf("invalid models.dev cost %s", field)
-			}
-			*dst = rat.FloatString(18)
-			converted, _ := new(big.Rat).SetString(*dst)
-			if converted.Cmp(rat) != 0 {
-				return nil, fmt.Errorf("models.dev cost exceeds exact decimal precision")
-			}
-			*dst = strings.TrimRight(strings.TrimRight(*dst, "0"), ".")
-			if *dst == "" {
-				*dst = "0"
-			}
 		}
-		for key := range entry.Cost {
-			if key != "input" && key != "output" && key != "cache_read" && key != "cache_write" {
-				warnings = append(warnings, "unsupported models.dev cost field: "+key)
-			}
-		}
-		m := pricing.ModelPrice{Model: id, Name: entry.Name, Standard: r, ContextMode: "same", Source: "external"}
 		if err := pricing.ValidateModel(m); err != nil {
 			return nil, err
 		}
 		warnings = append(warnings, missingWarnings(m)...)
+		sort.Strings(warnings)
 		out.Models = append(out.Models, m)
 		out.Warnings[id] = warnings
 	}

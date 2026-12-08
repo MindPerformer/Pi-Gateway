@@ -245,7 +245,7 @@ func (s *Server) handleUsageRecords(w http.ResponseWriter, r *http.Request) {
 	}
 	f.Limit, f.Offset = limit, offset
 
-	records, total, err := s.store.ListUsageRecords(r.Context(), f)
+	records, total, err := s.store.ListPricedUsageRecords(r.Context(), f)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib" // Registers the PostgreSQL database/sql driver.
@@ -18,9 +19,10 @@ import (
 
 // Store wraps a database/sql pool and exposes typed data access.
 type Store struct {
-	db     *sql.DB
-	path   string
-	driver string
+	db           *sql.DB
+	path         string
+	driver       string
+	usagePricing atomic.Pointer[usagePricingProvider]
 }
 
 // Options selects a persistence backend. DSN overrides Path for SQLite;
@@ -393,7 +395,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
  created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
-` + PricingSchemaSQL + UsageRepricingSchemaSQL
+` + PricingSchemaSQL + UsageRepricingSchemaSQL + QuotaEstimateSchemaSQL + QuotaSpendSchemaSQL
 
 // migrate retries transient SQLite setup contention between starting processes.
 func (s *Store) migrate() error {

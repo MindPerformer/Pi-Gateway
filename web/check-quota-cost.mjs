@@ -30,9 +30,11 @@ async function checkLocale(locale) {
         }, vue, '../i18n': i18n
     })
     const money = await loadTestModule('./src/api/stats-format.ts', {'../i18n': i18n})
-    const component = (await loadTestModule('./src/components/QuotaCostSummary.vue', {vue, '../api/stats-format': money, '../i18n': i18n, '../stores/ui': ui})).default
+    const preference = await loadTestModule('./src/stores/quota-cost.ts', {vue})
+    const {basis, setBasis} = preference.useQuotaCostBasis()
+    const component = (await loadTestModule('./src/components/QuotaCostSummary.vue', {vue, '../api/stats-format': money, '../i18n': i18n, '../stores/ui': ui, '../stores/quota-cost': preference})).default
     const render = props => renderToString(vue.createSSRApp({render: () => vue.h(component, props)}))
-    const usage = {cost_micros: 10000000, priced_requests: 2, unpriced_requests: 0}
+    const usage = {cost_micros: 10000000, base_cost_micros: 4000000, priced_requests: 2, unpriced_requests: 0}
     const windowCost = {
         limit_id: 'codex',
         role: 'secondary',
@@ -40,7 +42,10 @@ async function checkLocale(locale) {
         as_of: 200,
         usage,
         estimated_total_usd: 40,
-        estimated_remaining_usd: 30
+        estimated_remaining_usd: 30,
+        estimated_base_total_usd: 16,
+        estimated_base_remaining_usd: 12,
+        estimate_source: 'current'
     }
 
     assert.equal(ui.formatUntil(3 * 86400000 + 7 * 3600000), '3d 7h')
@@ -53,7 +58,7 @@ async function checkLocale(locale) {
     assert.equal(ui.formatUntil(Number.NaN), '—')
     const html = await render({usage, windowCost})
     for (const amount of [10, 40, 30]) assert.ok(html.includes(money.money(amount)), html)
-    for (const key of ['quota.windowCost', 'quota.estimatedTotal', 'quota.estimatedRemaining', 'quota.costHint', 'quota.costEstimateHint']) assert.ok(html.includes(t(key)), key)
+    for (const key of ['quota.windowCost', 'quota.estimatedTotal', 'quota.estimatedRemaining', 'quota.windowCostHint', 'quota.costEstimateHint']) assert.ok(html.includes(t(key)), key)
     assert.ok(html.includes('time:200'))
     const partial = {...usage, unpriced_requests: 2}
     const partialHTML = await render({
@@ -63,12 +68,13 @@ async function checkLocale(locale) {
         cycleLabel: '7d'
     })
     const visibleText = textContent(partialHTML)
-    for (const key of ['quota.usedShort', 'quota.estimateShort']) assert.ok(visibleText.includes(t(key)))
+    for (const key of ['quota.cycleUsedShort', 'quota.estimateShort']) assert.ok(visibleText.includes(t(key)))
     assert.ok(visibleText.includes(money.money(10)))
     assert.ok(visibleText.includes(money.money(40)))
     assert.ok(!visibleText.includes(t('quota.unpricedRequests', {count: 2})))
     assert.ok(!visibleText.includes(t('quota.costEstimateHint')))
-    assert.ok(partialHTML.includes(t('quota.unpricedRequests', {count: 2})))
+    assert.ok(!partialHTML.includes(t('quota.unpricedRequests', {count: 2})))
+    assert.ok(!partialHTML.includes((locale === 'zh-CN' ? '部分估算' : 'Partial estimate')))
     assert.ok(partialHTML.includes('cost-used') && partialHTML.includes('cost-estimate'))
     const missing = {...usage, cost_micros: 0, priced_requests: 0, unpriced_requests: 2}
     const zero = await render({
@@ -76,12 +82,12 @@ async function checkLocale(locale) {
         windowCost: {...windowCost, usage: missing, estimated_total_usd: 0, estimated_remaining_usd: 0}
     })
     assert.ok(zero.includes('—'))
-    assert.ok(zero.includes(t('pricing.costUnknown')))
+    assert.ok(!zero.includes(t('pricing.costUnknown')))
     assert.ok(!textContent(zero).includes(money.money(0)))
     const repriced = await render({usage: {...usage, repriced_requests: 2, repriced_cost_micros: 1250000}, windowCost: {...windowCost, partial: true}})
-    assert.ok(repriced.includes(t('pricing.repricedHint')))
-    assert.ok(repriced.includes(t('pricing.costPartial')))
-    assert.ok(repriced.includes(t('pricing.repricedSummary', {count: 2, amount: money.money(1.25)})))
+    assert.ok(!repriced.includes((locale === 'zh-CN' ? '部分估算' : 'Partial estimate')))
+    assert.ok(textContent(repriced).includes(money.money(10)))
+    assert.ok(textContent(repriced).includes(money.money(40)))
     const free = await render({usage: {...usage, cost_micros: 0}, windowCost: {...windowCost, estimated_total_usd: 0, estimated_remaining_usd: 0}})
     assert.ok(free.includes(money.money(0)))
     assert.ok(!free.includes(t('pricing.costUnknown')))
@@ -101,10 +107,34 @@ async function checkLocale(locale) {
     assert.ok(textContent(precision).includes(money.money(1.23)))
     assert.ok(precision.includes(money.money(1.234567)))
 
+    setBasis('base')
+    assert.equal(basis.value, 'base')
+    assert.equal(preference.useQuotaCostBasis().basis.value, 'base')
+    const base = await render({usage, windowCost})
+    for (const amount of [4, 16, 12]) assert.ok(base.includes(money.money(amount)), base)
+    for (const key of ['quota.baseWindowCost', 'quota.baseUsedShort', 'quota.baseCostHint']) assert.ok(base.includes(t(key)), key)
+    assert.ok(!textContent(base).includes(money.money(10)))
+    assert.ok(!textContent(base).includes(money.money(40)))
+    const missingBase = await render({usage: {...usage, base_cost_micros: undefined}, windowCost: {...windowCost, estimated_base_total_usd: null, estimated_base_remaining_usd: null}})
+    assert.ok(textContent(missingBase).includes('—'))
+    assert.ok(!textContent(missingBase).includes(money.money(10)))
+    assert.ok(!textContent(missingBase).includes(money.money(40)))
+    const sameBase = await render({usage, windowCost: {...windowCost, estimated_base_total_usd: undefined, estimated_base_remaining_usd: undefined}})
+    assert.ok(textContent(sameBase).includes(money.money(40)))
+    assert.ok(sameBase.includes(money.money(30)))
+    setBasis('api')
+    const carried = await render({usage: missing, windowCost: {...windowCost, usage: missing, unknown: true, estimate_source: 'history', previous_at: 100}})
+    assert.ok(textContent(carried).includes('—'))
+    assert.ok(textContent(carried).includes(money.money(40)))
+    assert.ok(carried.includes(t('quota.costHistoryHint')))
+    assert.ok(carried.includes(t('quota.costHistoryAsOf', {time: 'time:100'})))
+    assert.ok(!textContent(carried).includes(t('quota.costHistoryHint')))
+    assert.ok(!carried.includes((locale === 'zh-CN' ? '部分估算' : 'Partial estimate')))
+
 }
 // Each language owns its translation closure and loaded components; concurrent SSR never mutates a shared locale.
 await Promise.all(['en', 'zh-CN'].map(checkLocale))
-console.log('PASS: quota USD cost/estimate rendering in both languages, partial/missing/zero costs and day/hour countdown boundaries')
+console.log('PASS: API/base quota values, shared preference, history estimates, silent missing/partial costs and countdown boundaries in both languages')
 
 function textContent(html) {
     let result = '', start = 0

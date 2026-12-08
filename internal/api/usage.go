@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	neturl "net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,6 +55,9 @@ type usageTracker struct {
 	sessionID         string
 	tier              string
 	actualTier        string
+	sentTier          string
+	sentTierKnown     bool
+	upstreamHost      string
 	reasoningEffort   string
 	overrides         map[string]float64
 	priceSnapshot     *pricing.Snapshot
@@ -67,7 +71,32 @@ type usageSink struct {
 
 func (s *usageSink) OnRequestHeaders(url string, h http.Header) {
 	s.t.noteUpstreamStart(time.Now())
+	// The last attempted transport owns the status, even when it fails before
+	// response headers arrive. Do not carry a rejected upgrade into that attempt.
+	s.t.status = 0
+	if endpoint, err := neturl.Parse(url); err == nil {
+		s.t.upstreamHost = strings.ToLower(endpoint.Hostname())
+		switch endpoint.Scheme {
+		case "http", "https":
+			s.t.upstreamTransport = "sse"
+		case "ws", "wss":
+			s.t.upstreamTransport = "websocket"
+		}
+	}
 	s.Sink.OnRequestHeaders(url, h)
+}
+
+func (s *usageSink) OnRequestBody(raw []byte, compressed bool) {
+	// Sink bodies are the original JSON, even when the HTTP transport compresses
+	// its copy. This is the tier actually sent after rules and fallbacks.
+	var body struct {
+		ServiceTier string `json:"service_tier"`
+	}
+	if json.Unmarshal(raw, &body) == nil {
+		s.t.sentTier = strings.ToLower(strings.TrimSpace(body.ServiceTier))
+		s.t.sentTierKnown = true
+	}
+	s.Sink.OnRequestBody(raw, compressed)
 }
 
 func (s *usageSink) OnResponseHeaders(status int, h http.Header) {
@@ -79,6 +108,13 @@ func (s *usageSink) OnFrame(dir, kind, eventType string, raw []byte, parsed map[
 	if dir == "in" {
 		s.t.noteFrame(eventType, time.Now())
 		s.t.noteResponseMetadata(eventType, parsed)
+		if strings.HasPrefix(eventType, "response.") {
+			// Some upstreams report actual usage before the terminal event.
+			// Preserve it if the client cancels before the final counters arrive.
+			// Counters replace the previous snapshot; terminal OnUsage never adds
+			// the same tokens a second time.
+			s.t.noteUsage(upstream.ExtractUsage(parsed))
+		}
 	}
 	s.Sink.OnFrame(dir, kind, eventType, raw, parsed)
 }
@@ -169,9 +205,9 @@ func (t *usageTracker) noteUpstreamStart(now time.Time) {
 
 func (t *usageTracker) noteHeaders(status int, now time.Time) {
 	t.markSent()
-	if t.status == 0 {
-		t.status = status
-	}
+	// A failed WebSocket upgrade can be followed by a successful HTTP request.
+	// Keep the final attempt's status while retaining the first header timing.
+	t.status = status
 	if t.upstreamStartMS != 0 && t.headersMS == 0 {
 		if d := now.UnixMilli() - t.upstreamStartMS; d > 0 {
 			t.headersMS = d
@@ -339,19 +375,23 @@ func (t *usageTracker) cost() (*int64, string) {
 }
 
 func (t *usageTracker) billingDetails() pricing.Breakdown {
-	tier := t.actualTier
-	source := "upstream"
-	if tier == "" {
-		// Missing confirmation must never enable a requested Fast surcharge.
-		tier = "standard"
-		source = "default"
+	sent := t.tier
+	if t.sentTierKnown {
+		sent = t.sentTier
 	}
+	tier, source := pricing.BilledTier(sent, t.actualTier, t.upstreamHost)
 	snapshot := t.priceSnapshot
 	if snapshot == nil {
 		snapshot = pricing.BuiltinSnapshot()
 	}
-	d := snapshot.Explain(t.model, tier, t.overrides, t.usage.InputTokens, t.usage.CachedTokens, t.usage.CacheWriteTokens, t.usage.OutputTokens)
+	at := time.Time{}
+	if t.startedMS > 0 {
+		at = time.UnixMilli(t.startedMS)
+	}
+	d := snapshot.ExplainAt(t.model, tier, t.overrides, t.usage.InputTokens, t.usage.CachedTokens, t.usage.CacheWriteTokens, t.usage.OutputTokens, at)
 	d.TierSource = source
+	served := t.actualTier
+	d.SentTier, d.ServedTier, d.UpstreamHost = &sent, &served, t.upstreamHost
 	if !t.usage.HasUsage {
 		d.BaseCostMicros = nil
 		d.ContextCostMicros = nil
@@ -383,6 +423,12 @@ func (t *usageTracker) finalize(ctx context.Context, outcome string, errText str
 	if sendState == "" {
 		sendState = "not_sent"
 	}
+	status := t.status
+	if outcome == store.OutcomeAborted {
+		// Late upstream usage may arrive with HTTP 200/completed after the client
+		// leaves. Settlement must not turn that cancelled request into a success.
+		status = 499
+	}
 
 	rec := &store.UsageRecord{
 		RequestID:            t.requestID,
@@ -395,7 +441,7 @@ func (t *usageTracker) finalize(ctx context.Context, outcome string, errText str
 		RequestKind:          t.requestKind,
 		UpstreamTransport:    t.upstreamTransport,
 		Outcome:              usageOutcome(outcome),
-		StatusCode:           t.status,
+		StatusCode:           status,
 		ErrorMessage:         errText,
 		UpstreamSendState:    sendState,
 		HeadersMS:            t.headersMS,

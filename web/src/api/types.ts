@@ -596,6 +596,7 @@ export interface QuotaView {
 
 export interface AccountUsageCost {
     cost_micros: number
+    base_cost_micros?: number
     priced_requests: number
     unpriced_requests: number
     repriced_requests?: number
@@ -610,6 +611,10 @@ export interface QuotaWindowCost {
     usage: AccountUsageCost | null
     estimated_total_usd: number | null
     estimated_remaining_usd: number | null
+    estimated_base_total_usd?: number | null
+    estimated_base_remaining_usd?: number | null
+    estimate_source?: 'current' | 'history'
+    previous_at?: number
     partial?: boolean
     unknown?: boolean
     unavailable_reason?: string

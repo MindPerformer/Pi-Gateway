@@ -323,8 +323,8 @@ func TestPublicNetworkGuardAndRedirectValidation(t *testing.T) {
 		}
 	}
 }
-func TestModelsDevUsesOnlyOpenAIPreservesUnknownAndWarns(t *testing.T) {
-	raw := []byte(`{"anthropic":{"models":{"unwanted":{"cost":{"input":1,"output":2}}}},"openai":{"models":{"vendor/model":{"name":"Fixture","cost":{"input":0.25,"output":2.5,"tiers":[{}]}}}}}`)
+func TestModelsDevUsesOnlyOpenAIAndWarnsUnsupportedFields(t *testing.T) {
+	raw := []byte(`{"anthropic":{"models":{"unwanted":{"cost":{"input":1,"output":2}}}},"openai":{"models":{"vendor/model":{"name":"Fixture","cost":{"input":0.25,"output":2.5,"other_cost":1}}}}}`)
 	result, err := parseModelsDev(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -333,14 +333,14 @@ func TestModelsDevUsesOnlyOpenAIPreservesUnknownAndWarns(t *testing.T) {
 		t.Fatal("provider filtering")
 	}
 	p := result.Models[0]
-	if p.Standard.CachedInput != "" || p.Standard.CacheWrite != "" {
-		t.Fatal("missing costs became free")
+	if p.Standard.CachedInput != "0" || p.Standard.CacheWrite != "0" {
+		t.Fatal("omitted cache rates must match the source catalog's zero defaults")
 	}
 	if p.Standard.Input != "0.25" || p.Standard.Output != "2.5" {
 		t.Fatalf("wrong units: %+v", p.Standard)
 	}
 	warnings := strings.Join(result.Warnings[p.Model], " ")
-	if !strings.Contains(warnings, "tiers") || !strings.Contains(warnings, "unknown") {
+	if !strings.Contains(warnings, "unsupported models.dev cost field: other_cost") {
 		t.Fatalf("missing warnings: %s", warnings)
 	}
 	if _, err = parseModelsDev([]byte(`{"openai":{"models":{"bad":{"cost":{"input":-1}}}}}`)); err == nil {

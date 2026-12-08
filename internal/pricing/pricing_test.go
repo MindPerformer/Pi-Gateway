@@ -12,6 +12,8 @@ func TestLookupKnownModel(t *testing.T) {
 		model string
 		want  [4]float64
 	}{
+		{"gpt-6.2-astra", [4]float64{8, 0.4, 10, 40}},
+		{"gpt-6.2-sol", [4]float64{2, 0.1, 2.5, 10}},
 		{"gpt-6-astra", [4]float64{10, 1, 12.5, 50}},
 		{"gpt-6.1-sol", [4]float64{2, 0.1, 2.5, 10}},
 		{"gpt-6.1-terra", [4]float64{1, 0.05, 1.25, 5}},
@@ -56,8 +58,8 @@ func TestLookupKnownModel(t *testing.T) {
 		{"gpt-5.5-cyber", [4]float64{12.5, 1.25, 0, 75}},
 		{"chat-latest", [4]float64{5, 0.5, 0, 30}},
 	}
-	if len(pricingRules) != len(cases) || len(cases) != 43 {
-		t.Fatalf("catalog has %d models, want all 43", len(pricingRules))
+	if len(pricingRules) != len(cases) || len(cases) != 45 {
+		t.Fatalf("catalog has %d models, want all 45", len(pricingRules))
 	}
 	for _, tc := range cases {
 		t.Run(tc.model, func(t *testing.T) {
@@ -126,31 +128,27 @@ func TestLookupTierAndLongContext(t *testing.T) {
 	}
 }
 
-func TestSol61NoLongContextSurcharge(t *testing.T) {
+func TestSol61LongContextUsesAPIRates(t *testing.T) {
 	for _, tc := range []struct {
 		tier   string
-		factor int64
+		factor float64
 	}{
-		{"", 2}, {"standard", 2}, {"default", 2}, {"flex", 1}, {"fast", 4}, {"priority", 4},
+		{"", 1}, {"standard", 1}, {"default", 1}, {"flex", 0.5}, {"fast", 2}, {"priority", 2}, {"ultrafast", 6},
 	} {
 		t.Run(tc.tier, func(t *testing.T) {
 			for _, multiplier := range []float64{1, 2} {
 				overrides := map[string]float64{"gpt-6.1-sol": multiplier}
 				r, _, ok := Lookup(" /OPENAI/GPT-6.1-SOL ", tc.tier, overrides)
-				reportTestFailure(t, !ok || r.LongContextThreshold != 0 || r.LongContext != nil || r.UnpricedLongContext, func() {
-					t.Fatalf("long context pricing still enabled: %+v", r)
-				})
-				for _, input := range []int64{271999, 272000, 272001, 1000000} {
-					// uncached + cached/20 + write*1.25 + output*5, scaled by tier and override.
-					want := (input - 150000 + 5000 + 62500 + 5000) * tc.factor * int64(multiplier)
-					requireCost(t, r, input, 100000, 50000, 1000, want)
-					d := Explain("gpt-6.1-sol", tc.tier, overrides, input, 100000, 50000, 1000)
-					reportTestFailure(t, d.LongContext || d.ContextThreshold != 0 || d.TotalCostMicros == nil || *d.TotalCostMicros != want || d.UnavailableReason != "", func() {
-						t.Fatalf("incorrect bill: %+v, want %d", d, want)
-					})
-					reportTestFailure(t, *d.ContextMultipliers != (Rates{1, 1, 1, 1}), func() {
-						t.Fatalf("context surcharge in bill: %+v", d.ContextMultipliers)
-					})
+				if !ok || r.LongContextThreshold != 272000 || r.LongContext == nil || r.ContextComparison != "gt" {
+					t.Fatalf("missing strict long-context prices: %+v", r)
+				}
+				for _, sample := range []struct{ input, micros int64 }{{271999, 388998}, {272000, 389000}, {272001, 773004}, {1000000, 3685000}} {
+					want := int64(float64(sample.micros) * tc.factor * multiplier)
+					requireCost(t, r, sample.input, 100000, 50000, 1000, want)
+					d := Explain("gpt-6.1-sol", tc.tier, overrides, sample.input, 100000, 50000, 1000)
+					if d.LongContext != (sample.input > 272000) || d.TotalCostMicros == nil || *d.TotalCostMicros != want || d.UnavailableReason != "" {
+						t.Fatalf("incorrect API bill: %+v, want %d", d, want)
+					}
 				}
 			}
 		})

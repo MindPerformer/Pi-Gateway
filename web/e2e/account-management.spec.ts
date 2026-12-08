@@ -110,6 +110,47 @@ async function fixture(page: Page, count = 23, meStatus = 200, accountOverrides:
     return {requests, errors}
 }
 
+test('额度整周期金额可切换口径并保留选择，历史预估仅在提示中说明', async ({page}) => {
+    const now = Date.now()
+    const weekly = {limit_id: 'codex', role: 'secondary' as const, kind: '7d', used_percent: 25, reset_at: now + 3 * 86400000, window_seconds: 7 * 86400, limit_reached: false}
+    const usage = {cost_micros: 10000000, base_cost_micros: 4000000, priced_requests: 2, unpriced_requests: 1}
+    const state = await fixture(page, 1, 200, {
+        codex_linked: true,
+        quota: {
+            cost: usage,
+            window_costs: [{limit_id: 'codex', role: 'secondary', start_at: now - 4 * 86400000, as_of: now, usage, estimated_total_usd: 40, estimated_remaining_usd: 30, estimated_base_total_usd: 16, estimated_base_remaining_usd: 12, estimate_source: 'history', previous_at: now - 7 * 86400000, partial: true}],
+            report: {plan_type: 'plus', allowed: true, limit_reached: false, windows: [weekly], fetched_at: now},
+            reset_credits: null, windows: [weekly], session: null, weekly, updated_at: now, available: true,
+        },
+    })
+    await page.route('**/api/usage/official?*', route => route.fulfill({json: {items: [], sync: [], total_credits: null, equivalent_usd: null, credits_per_usd: 25, pending_days: 0, missing_credit_days: 0}}))
+    await page.goto('/accounts')
+    const quota = page.locator('.quota-cell').first()
+    await expect(quota.locator('.cost-used')).toHaveText('已用 US$10.00')
+    await expect(quota.locator('.cost-estimate')).toHaveText('整周期 US$40.00')
+    await expect(quota).not.toContainText('部分估算')
+    await expect(quota.locator('.cost-summary')).toHaveAttribute('title', /本周期尚在积累用量/)
+    await expect(quota.locator('.cost-summary')).not.toHaveAttribute('title', /缺少定价|部分估算/)
+    await quota.getByRole('button', {name: /7d/}).click()
+    const dialog = page.getByRole('dialog', {name: /额度用量/})
+    await dialog.getByRole('button', {name: '基础费率', exact: true}).click()
+    await expect(dialog.getByRole('button', {name: '基础费率', exact: true})).toHaveAttribute('aria-pressed', 'true')
+    await expect(dialog.locator('.cost-estimate')).toHaveText('整周期 US$16.00')
+    await expect(quota.locator('.cost-used')).toHaveText('基础已用 US$4.00')
+    await expect(quota.locator('.cost-estimate')).toHaveText('整周期 US$16.00')
+    expect(await page.evaluate(() => localStorage.getItem('pi-gateway-quota-cost-basis'))).toBe('base')
+    expect(await page.locator('button button').count()).toBe(0)
+    await page.setViewportSize({width: 390, height: 844})
+    expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
+    await page.keyboard.press('Escape')
+    await page.reload()
+    await expect(quota.locator('.cost-estimate')).toHaveText('整周期 US$16.00')
+    await quota.getByRole('button', {name: /7d/}).click()
+    await dialog.getByRole('button', {name: 'API 等价', exact: true}).click()
+    await expect(quota.locator('.cost-estimate')).toHaveText('整周期 US$40.00')
+    expect(state.errors).toEqual([])
+})
+
 test('跨页选择、批量加入分组与禁用，导出使用实际选中 ID', async ({page}) => {
     const state = await fixture(page)
     await page.goto('/accounts')

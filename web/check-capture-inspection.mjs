@@ -16,6 +16,7 @@ const moduleURL = source => `data:text/javascript;base64,${Buffer.from(source.re
 const diffURL = moduleURL(compile('captureDiff'))
 const {
     frameSnapshot,
+    captureTokensUnknown,
     requestSnapshots,
     responseHeaderSnapshots,
     captureRows,
@@ -108,6 +109,56 @@ function check(name, fn) {
     checked++;
     console.log(`PASS: ${name}`)
 }
+
+check('cancelled unmetered responses display unknown even with many complete captured events', () => {
+    const record = capture([
+        frame(0, 'in', 'sse_event', {type: 'response.created', response: {usage: null}}),
+        ...Array.from({length: 252}, (_, i) => frame(i + 1, 'in', 'sse_event', {
+            type: 'response.function_call_arguments.delta', delta: '{"usage":{"total_tokens":0}}',
+        })),
+    ], {outcome: 'aborted', prompt_tokens: 0, completion_tokens: 0, total_tokens: 0})
+    assert.equal(captureTokensUnknown(record), true)
+    assert.equal(captureTokensUnknown({...record, truncated: true}), true)
+})
+check('explicit numeric zero usage remains zero for upstream SSE, WS, and HTTP responses', () => {
+    for (const kind of ['sse_event', 'ws_frame', 'http_response']) {
+        for (const data of [{usage: {input_tokens: 0, output_tokens: 0}}, {response: {usage: {total_tokens: 0}}}]) {
+            const record = capture([frame(0, 'in', kind, data)], {
+                outcome: 'aborted', prompt_tokens: 0, completion_tokens: 0, total_tokens: 0,
+            })
+            assert.equal(captureTokensUnknown(record), false)
+            assert.equal(captureTokensUnknown({...record, response_frames: [{...record.response_frames[0], data: undefined, text: JSON.stringify(data)}]}), false)
+        }
+    }
+})
+check('capture token evidence excludes requests, tool content, invalid counts, and client rewrites', () => {
+    const base = {outcome: 'aborted', prompt_tokens: 0, completion_tokens: 0, total_tokens: 0}
+    for (const dir of ['out', 'client_out', 'client_in', 'internal']) {
+        assert.equal(captureTokensUnknown(capture([frame(0, dir, 'sse_event', {usage: {total_tokens: 0}})], base)), true)
+    }
+    for (const kind of ['request_body', 'rule_input', 'handshake_response']) {
+        assert.equal(captureTokensUnknown(capture([frame(0, 'in', kind, {usage: {total_tokens: 0}})], base)), true)
+    }
+    for (const data of [
+        {usage: null}, {usage: {}}, {usage: {total_tokens: '0'}}, {usage: {total_tokens: -1}},
+        {usage: {total_tokens: Number.NaN}}, {usage: {total_tokens: Number.POSITIVE_INFINITY}},
+        {usage: '{"total_tokens":0}'}, {response: '{"usage":{"total_tokens":0}}'},
+        {input: [{usage: {total_tokens: 0}}]}, {response: {output: [{usage: {total_tokens: 0}}]}},
+        {item: {arguments: '{"usage":{"total_tokens":0}}'}},
+    ]) {
+        assert.equal(captureTokensUnknown(capture([frame(0, 'in', 'sse_event', data)], base)), true)
+    }
+    assert.equal(captureTokensUnknown(capture([{...frame(0, 'in', 'sse_event'), text: '{"usage":'}], base)), true)
+})
+check('positive capture counters and non-cancelled records keep their existing token display', () => {
+    const base = {outcome: 'aborted', prompt_tokens: 0, completion_tokens: 0, total_tokens: 0}
+    for (const field of ['prompt_tokens', 'completion_tokens', 'total_tokens']) {
+        assert.equal(captureTokensUnknown(capture([], {...base, [field]: 1})), false)
+    }
+    for (const outcome of ['ok', 'error', 'running']) {
+        assert.equal(captureTokensUnknown(capture([], {...base, outcome})), false)
+    }
+})
 
 check('false/null/empty payloads remain recorded; absent payloads do not', () => {
     for (const data of [null, false, 0, '', {}, []]) assert.deepEqual(frameSnapshot({data}), {

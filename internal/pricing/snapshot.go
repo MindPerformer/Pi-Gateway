@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // DecimalRates stores USD per million tokens. Empty means unknown, not free.
@@ -23,9 +24,11 @@ type ModelPrice struct {
 	Standard          *DecimalRates `json:"standard"`
 	Flex              *DecimalRates `json:"flex"`
 	Fast              *DecimalRates `json:"fast"`
+	Ultrafast         *DecimalRates `json:"ultrafast"`
 	LongStandard      *DecimalRates `json:"long_standard"`
 	LongFlex          *DecimalRates `json:"long_flex"`
 	LongFast          *DecimalRates `json:"long_fast"`
+	LongUltrafast     *DecimalRates `json:"long_ultrafast"`
 	ContextMode       string        `json:"context_mode"`
 	ContextThreshold  int64         `json:"context_threshold"`
 	ContextComparison string        `json:"context_comparison"`
@@ -77,7 +80,7 @@ func ValidateModel(m ModelPrice) error {
 			return fmt.Errorf("invalid alias")
 		}
 	}
-	for _, tier := range []*DecimalRates{m.Standard, m.Flex, m.Fast, m.LongStandard, m.LongFlex, m.LongFast} {
+	for _, tier := range []*DecimalRates{m.Standard, m.Flex, m.Fast, m.Ultrafast, m.LongStandard, m.LongFlex, m.LongFast, m.LongUltrafast} {
 		if tier == nil {
 			continue
 		}
@@ -121,6 +124,7 @@ func cloneModel(m ModelPrice) ModelPrice {
 	}
 	m.Standard, m.Flex, m.Fast = clone(m.Standard), clone(m.Flex), clone(m.Fast)
 	m.LongStandard, m.LongFlex, m.LongFast = clone(m.LongStandard), clone(m.LongFlex), clone(m.LongFast)
+	m.Ultrafast, m.LongUltrafast = clone(m.Ultrafast), clone(m.LongUltrafast)
 	return m
 }
 
@@ -193,6 +197,7 @@ func BuiltinModels() []ModelPrice {
 		m := ModelPrice{Model: name, Source: "builtin", ContextMode: "same", ContextComparison: "gte"}
 		m.Standard, m.Flex, m.Fast = convert(p.standard, p.cacheWritePercent), convert(p.flex, p.cacheWritePercent), convert(p.fast, p.cacheWritePercent)
 		m.LongStandard, m.LongFlex, m.LongFast = convert(p.longStandard, p.cacheWritePercent), convert(p.longFlex, p.cacheWritePercent), convert(p.longFast, p.cacheWritePercent)
+		m.Ultrafast, m.LongUltrafast = convert(p.ultrafast, p.cacheWritePercent), convert(p.longUltrafast, p.cacheWritePercent)
 		if p.unpricedLongContext {
 			m.ContextMode = "unpriced"
 		} else if p.longStandard != (tokenRates{}) {
@@ -233,6 +238,11 @@ func (s *Snapshot) find(model string) (ModelPrice, bool) {
 	i, ok := s.index[strings.TrimSpace(model)]
 	if !ok {
 		i, ok = s.builtinIndex[normalizeModel(model)]
+	}
+	if !ok {
+		if base, dated := datedModelBase(model); dated {
+			i, ok = s.builtinIndex[base]
+		}
 	}
 	if !ok || s.models[i].Disabled {
 		return ModelPrice{}, false
@@ -308,6 +318,12 @@ func ruleDecimalRates(r Rule) *DecimalRates {
 }
 
 func (s *Snapshot) Lookup(model, tier string, overrides map[string]float64) (Rule, string, bool) {
+	return s.LookupAt(model, tier, overrides, time.Now())
+}
+
+// LookupAt selects the rates that apply on the request's date, so historical
+// usage never moves between promotional and regular Ultrafast prices.
+func (s *Snapshot) LookupAt(model, tier string, overrides map[string]float64, at time.Time) (Rule, string, bool) {
 	m, ok := s.find(model)
 	if !ok {
 		return Rule{}, "", false
@@ -317,11 +333,25 @@ func (s *Snapshot) Lookup(model, tier string, overrides map[string]float64) (Rul
 		return Rule{}, "", false
 	}
 	short, long := m.Standard, m.LongStandard
+	tierFactor := 1.0
 	switch selected {
 	case "flex":
 		short, long = m.Flex, m.LongFlex
 	case "fast":
 		short, long = m.Fast, m.LongFast
+	case "ultrafast":
+		short, long = m.Ultrafast, m.LongUltrafast
+		if isDatedUltrafast(m.Model) {
+			switch {
+			case m.Source == "builtin":
+				tierFactor = APITierFactor(m.Model, selected, at) / 6
+			case short == nil && m.Source == "external" && (m.SourceID == "models-dev" || m.SourceURL == "https://models.dev/api.json"):
+				// models.dev advertises this mode without an explicit cost.
+				// Magpie derives the official dated rate from Standard.
+				short, long = m.Standard, m.LongStandard
+				tierFactor = APITierFactor(m.Model, selected, at)
+			}
+		}
 	}
 	if short == nil {
 		return Rule{}, "", false
@@ -334,6 +364,11 @@ func (s *Snapshot) Lookup(model, tier string, overrides map[string]float64) (Rul
 		} else {
 			l := decimalRule(long)
 			r.LongContext = &l
+		}
+	}
+	if tierFactor != 1 {
+		if !scaleRule(&r, tierFactor) {
+			return Rule{}, "", false
 		}
 	}
 	keys := []string{model, strings.TrimSpace(model), m.Model}

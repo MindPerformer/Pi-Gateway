@@ -86,6 +86,9 @@ upstream:
   #   websocket        a fresh WebSocket per request
   #   websocket-cached reuse a pooled WebSocket per session (sends incremental input)
   #   auto             prefer websocket-cached, fall back to SSE on transport failure
+  # All WebSocket preferences can fall back to HTTP/SSE when setup fails before
+  # response.create is sent. A possibly started request or socket-bound parent
+  # is never replayed. HTTP 401/429 and redirects retain their original errors.
   transport: sse
 
   # Adapt recognized Codex multi-agent V2 messages/tools. Set false to preserve
@@ -112,6 +115,11 @@ upstream:
   response_header_timeout_seconds: 0
   # Abandon a stream when the upstream goes silent for this long.
   idle_timeout_seconds: 300
+  # After the client stops, read an already-submitted response for at most this
+  # many seconds to collect its final usage. Generation may continue and consume
+  # quota during this period. 0 cancels immediately. Environment override:
+  # PI_GATEWAY_UPSTREAM_CANCEL_DRAIN_TIMEOUT_SECONDS.
+  cancel_drain_timeout_seconds: 180
   # Explicit request timeout. When > 0 it is also advertised as
   # "X-Stainless-Timeout: <seconds>", mirroring Pi, which only sends that header
   # when the caller passes an explicit timeout. 0 keeps the header absent (the SDK

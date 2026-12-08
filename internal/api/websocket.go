@@ -192,8 +192,9 @@ func (s *Server) serveWSExchange(ctx context.Context, writer *wsFrameWriter, r *
 		return err
 	}
 
-	// A per-exchange context so a client disconnect cannot leave the upstream call
-	// running, but a slow upstream still streams to the client.
+	// The exchange context stops client delivery immediately on disconnect.
+	// An already-submitted upstream generation may finish within its billing
+	// drain budget; no later exchange inherits that detached lifetime.
 	exchangeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -213,7 +214,13 @@ func (s *Server) serveWSExchange(ctx context.Context, writer *wsFrameWriter, r *
 
 	req, err := s.newUpstreamRequest(exchangeCtx, p)
 	if err != nil {
-		outcome, runErr = store.OutcomeError, err
+		if canceled := exchangeCtx.Err(); canceled != nil {
+			err = canceled
+		}
+		outcome, runErr = outcomeFor(err, exchangeCtx), err
+		if exchangeCtx.Err() != nil || isDownstreamClosed(err) {
+			return err
+		}
 		frame, _ := json.Marshal(streamErrorPayload(err, p.ResponseHeaders))
 		if werr := writer.write(ctx, frame); werr == nil && p.Recorder != nil {
 			p.Recorder.OnFrame(capture.DirClientOut, "ws_frame", "error", frame, nil)
@@ -225,7 +232,7 @@ func (s *Server) serveWSExchange(ctx context.Context, writer *wsFrameWriter, r *
 	_, err = s.streamWith429Retry(exchangeCtx, p, req, func(event *upstream.Event) error { return delivery.onEvent(exchangeCtx, event) })
 	if err != nil {
 		outcome, runErr = outcomeFor(err, exchangeCtx), err
-		if exchangeCtx.Err() != nil || delivery.errorForwarded {
+		if exchangeCtx.Err() != nil || isDownstreamClosed(err) || delivery.errorForwarded {
 			return err
 		}
 		frame, _ := json.Marshal(streamErrorPayload(err, p.ResponseHeaders))
@@ -367,7 +374,7 @@ func (delivery *wsDelivery) onEvent(ctx context.Context, event *upstream.Event) 
 	// metadata since this socket has already completed its HTTP upgrade.
 	rawOut, dataOut := delivery.eventPayload(event)
 	if werr := delivery.writer.write(ctx, rawOut); werr != nil {
-		return werr
+		return &upstream.DownstreamClosedError{Err: werr}
 	}
 	if delivery.prepared.Recorder != nil {
 		delivery.prepared.Recorder.OnFrame(capture.DirClientOut, "ws_frame", event.Type, rawOut, dataOut)

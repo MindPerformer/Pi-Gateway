@@ -81,12 +81,27 @@ test('差異閱讀區有可及名稱，鍵盤可捲動長內容', async ({page, 
     await expect(region).toBeFocused()
     expect(await region.evaluate(element => element.scrollHeight > element.clientHeight)).toBe(true)
     const scrollTop = () => region.evaluate(element => element.scrollTop)
+    const pressAndFinishScroll = async (key: 'ArrowDown' | 'PageDown') => {
+        // A positive scrollTop can still be an intermediate animation frame.
+        // Observe completion before dispatch, so consecutive keys do not overlap.
+        const scrollEnd = await region.evaluateHandle(element => {
+            const state = {ended: false}
+            element.addEventListener('scrollend', () => { state.ended = true }, {once: true})
+            return state
+        })
+        try {
+            await page.keyboard.press(key)
+            await expect.poll(() => scrollEnd.evaluate(state => state.ended)).toBe(true)
+        } finally {
+            await scrollEnd.dispose()
+        }
+    }
     const start = await scrollTop()
-    await page.keyboard.press('ArrowDown')
+    await pressAndFinishScroll('ArrowDown')
     await expect.poll(scrollTop).toBeGreaterThan(start)
     // Verify a separate page-sized advance without a platform-dependent reset shortcut.
     const afterArrow = await scrollTop()
-    await page.keyboard.press('PageDown')
+    await pressAndFinishScroll('PageDown')
     await expect.poll(scrollTop).toBeGreaterThan(afterArrow + 100)
     await page.keyboard.press('Tab')
     await expect(region).not.toBeFocused()

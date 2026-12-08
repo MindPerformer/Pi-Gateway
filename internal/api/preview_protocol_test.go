@@ -13,10 +13,6 @@ import (
 func TestPreviewOptionsAcrossTransportsAndRules(t *testing.T) {
 	for _, transport := range []string{"sse", "websocket", "websocket-cached", "auto-fallback-sse"} {
 		for _, downstream := range []string{"http", "ws"} {
-			// auto selects websocket-cached for downstream WS, without SSE fallback.
-			if transport == "auto-fallback-sse" && downstream == "ws" {
-				continue
-			}
 			t.Run(downstream+"/"+transport, func(t *testing.T) { runPreviewOptionsAcrossTransportsAndRulesCase(t, &transport, &downstream) })
 		}
 	}

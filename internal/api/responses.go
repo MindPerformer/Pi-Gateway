@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -47,8 +49,13 @@ func (s *Server) handleResponsesHTTP(w http.ResponseWriter, r *http.Request) {
 
 	req, err := s.newUpstreamRequest(ctx, p)
 	if err != nil {
-		outcome, runErr = store.OutcomeError, err
-		writeError(captureJSONResponse(w, p.Recorder, "error"), errorFromUpstream(err))
+		if canceled := ctx.Err(); canceled != nil {
+			err = canceled
+		}
+		outcome, runErr = outcomeFor(err, ctx), err
+		if ctx.Err() == nil && !isDownstreamClosed(err) {
+			writeError(captureJSONResponse(w, p.Recorder, "error"), errorFromUpstream(err))
+		}
 		return
 	}
 
@@ -66,6 +73,9 @@ func (s *Server) newUpstreamRequest(ctx context.Context, p *prepared) (*upstream
 	if err != nil {
 		return nil, err
 	}
+	// EnsureFreshToken returns the stored account identity as well as its token.
+	// A SIWC chatgpt:<email/uuid> identity is local, not a Codex workspace header.
+	credentialAccountID := piwire.AccountIDForHeader(accountID)
 
 	rt := s.settings.Get()
 	headerOpts := piwire.HeaderOptions{
@@ -89,17 +99,22 @@ func (s *Server) newUpstreamRequest(ctx context.Context, p *prepared) (*upstream
 	sseHeaders, wsHeaders := piwire.BuildSSEHeaders(headerOpts), piwire.BuildWSHeaders(headerOpts)
 	if p.RuleEngine != nil {
 		p.RuleContext["settings"] = s.ruleSettings(rt)
-		sseHeaders, err = p.buildRuleHeaders(ctx, "sse", accountID)
+		sseHeaders, err = p.buildRuleHeaders(ctx, "sse", credentialAccountID)
 		if err != nil {
 			return nil, pipelineAPIError(err)
 		}
-		wsHeaders, err = p.buildRuleHeaders(ctx, "websocket", accountID)
+		wsHeaders, err = p.buildRuleHeaders(ctx, "websocket", credentialAccountID)
 		if err != nil {
 			return nil, pipelineAPIError(err)
 		}
 		sseHeaders.Set("Authorization", "Bearer "+accessToken)
 		wsHeaders.Set("Authorization", "Bearer "+accessToken)
 	}
+	// Apply this boundary after rules too: existing saved profiles may still
+	// contain Codex-only headers or a literal local identity. Use the original
+	// identity to distinguish SIWC from other configured upstream credentials.
+	piwire.SanitizeAccountHeaders(sseHeaders, accountID)
+	piwire.SanitizeAccountHeaders(wsHeaders, accountID)
 	return &upstream.Request{
 		CompactionMode:     p.CompactionMode,
 		CompactionModel:    p.CompactionModel,
@@ -151,6 +166,9 @@ func (s *Server) serveSSE(w http.ResponseWriter, ctx context.Context, p *prepare
 			if delivery.completed {
 				return store.OutcomeOK, nil
 			}
+			return outcome, err
+		}
+		if ctx.Err() != nil || isDownstreamClosed(err) {
 			return outcome, err
 		}
 		if !delivery.wroteHeaders {
@@ -232,7 +250,12 @@ func (s *Server) serveAggregated(w http.ResponseWriter, ctx context.Context, p *
 		return nil
 	})
 	if err != nil {
-		writeError(captureJSONResponse(w, p.Recorder, "error"), errorFromUpstream(err, p.ResponseHeaders))
+		if ctx.Err() == nil && !isDownstreamClosed(err) {
+			writeError(captureJSONResponse(w, p.Recorder, "error"), errorFromUpstream(err, p.ResponseHeaders))
+		}
+		return outcomeFor(err, ctx), err
+	}
+	if err := ctx.Err(); err != nil {
 		return outcomeFor(err, ctx), err
 	}
 
@@ -251,11 +274,34 @@ func (s *Server) serveAggregated(w http.ResponseWriter, ctx context.Context, p *
 	var transformErr error
 	payload, transformErr = p.transformResponseBody(ctx, payload)
 	if transformErr != nil {
-		writeError(captureJSONResponse(w, p.Recorder, "error"), errorFromUpstream(transformErr, p.ResponseHeaders))
-		return store.OutcomeError, transformErr
+		if ctx.Err() == nil && !isDownstreamClosed(transformErr) {
+			writeError(captureJSONResponse(w, p.Recorder, "error"), errorFromUpstream(transformErr, p.ResponseHeaders))
+		}
+		return outcomeFor(transformErr, ctx), transformErr
 	}
-	writeJSON(captureJSONResponse(w, p.Recorder, "response"), http.StatusOK, payload)
+	if err := ctx.Err(); err != nil {
+		return outcomeFor(err, ctx), err
+	}
+	writer := checkedJSONResponseWriter{captureJSONResponse(w, p.Recorder, "response")}
+	if err := writeJSON(writer, http.StatusOK, payload); err != nil {
+		return outcomeFor(err, ctx), err
+	}
 	return store.OutcomeOK, nil
+}
+
+// Only actual downstream writes carry this marker. JSON encoding errors remain
+// ordinary response errors, and accepted bytes still reach the capture writer.
+type checkedJSONResponseWriter struct{ http.ResponseWriter }
+
+func (w checkedJSONResponseWriter) Write(raw []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(raw)
+	if err == nil && n != len(raw) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		return n, &upstream.DownstreamClosedError{Err: err}
+	}
+	return n, nil
 }
 
 // captureJSONResponse observes only non-streaming writes, keeping writeError and
@@ -310,7 +356,7 @@ func outcomeFor(err error, ctx context.Context) string {
 	if err == nil {
 		return store.OutcomeOK
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || isDownstreamClosed(err) {
 		return store.OutcomeAborted
 	}
 	msg := strings.ToLower(err.Error())
@@ -319,6 +365,11 @@ func outcomeFor(err error, ctx context.Context) string {
 		return store.OutcomeAborted
 	}
 	return store.OutcomeError
+}
+
+func isDownstreamClosed(err error) bool {
+	var closed *upstream.DownstreamClosedError
+	return errors.As(err, &closed)
 }
 
 // safeRetryHeaders copies only SDK retry controls and the upstream request id.
@@ -355,7 +406,7 @@ type sseDelivery struct {
 	prepared                            *prepared
 	flusher                             http.Flusher
 	wroteHeaders, first, errorForwarded bool
-	terminal, completed               bool
+	terminal, completed                 bool
 }
 
 func (delivery *sseDelivery) commit() {
@@ -391,8 +442,14 @@ func (delivery *sseDelivery) onEvent(ctx context.Context, event *upstream.Event)
 	}
 	delivery.commit()
 	setResponseWriteDeadline(delivery.writer)
-	if _, werr := delivery.writer.Write(formatSSEFrame(event.Raw)); werr != nil {
-		return werr
+	frame := formatSSEFrame(event.Raw)
+	if n, werr := delivery.writer.Write(frame); werr != nil {
+		return &upstream.DownstreamClosedError{Err: werr}
+	} else if n != len(frame) {
+		return &upstream.DownstreamClosedError{Err: io.ErrShortWrite}
+	}
+	if err := http.NewResponseController(delivery.writer).Flush(); err != nil {
+		return &upstream.DownstreamClosedError{Err: err}
 	}
 	if upstreamEventContainsError(event) {
 		delivery.errorForwarded = true
@@ -405,6 +462,5 @@ func (delivery *sseDelivery) onEvent(ctx context.Context, event *upstream.Event)
 		// The client hop: exactly the bytes handed to the client.
 		delivery.prepared.Recorder.OnFrame(capture.DirClientOut, "sse_event", event.Type, event.Raw, event.Data)
 	}
-	delivery.flusher.Flush()
 	return nil
 }

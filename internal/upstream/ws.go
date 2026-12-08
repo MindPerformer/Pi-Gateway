@@ -31,8 +31,8 @@ func (e *WSFrameTooLargeError) Error() string {
 func (e *WSFrameTooLargeError) Unwrap() error { return ErrWSFrameTooLarge }
 
 // buildWSFrame creates an API Responses WebSocket request without mutating the
-// HTTP body. Streaming is implicit on this transport: stream and background are
-// HTTP-only options, unlike the legacy Pi Codex backend's wire format.
+// HTTP body. Streaming is implicit on this transport. SIWC uses one implicit
+// lane per connection and rejects stream_id; the pool already serializes turns.
 func buildWSFrame(body []byte) ([]byte, error) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
@@ -63,7 +63,7 @@ func buildWSFrame(body []byte) ([]byte, error) {
 		}
 		name := key.(string) // A validated JSON object's keys are strings.
 		switch name {
-		case "stream", "background", "type":
+		case "stream", "stream_options", "stream_id", "background", "type":
 			// The envelope type belongs to the transport, not client extensions.
 		default:
 			frame.Set(name, value)
@@ -96,6 +96,11 @@ func (c *Client) streamWS(ctx context.Context, req *Request, onEvent func(*Event
 			return nil, continuationMismatch()
 		}
 		key = r.SessionID // trusted opaque original pool scope, not this downstream's ID
+	}
+	// Observe the attempt before dialing so rejected upgrades retain their URL
+	// and headers. The request body is observed only once a socket is acquired.
+	if req.Sink != nil {
+		req.Sink.OnRequestHeaders(c.cfg.WSURL, req.WSHeaders)
 	}
 	conn, reused, result, err := c.acquireWSConnection(ctx, req, key, explicit)
 	if err != nil {
@@ -133,15 +138,19 @@ func (c *Client) streamWS(ctx context.Context, req *Request, onEvent func(*Event
 		if control != nil {
 			control.clear()
 		}
+		if cancelDrainAbandoned(ctx) {
+			keep = false
+			conn.markDead()
+		}
 		close(watchDone)
 		<-watchExited // Never let a previous request's watcher close a reused socket.
 		c.releaseWSConnection(ctx, key, conn, keep)
 	}()
 
-	// Record the WebSocket handshake request side once per exchange.
+	// Record the actual response.create body, including any safe cached delta.
 	c.observeWSRequest(req, frame)
 
-	if err := writeWSRequest(conn, frame); err != nil {
+	if err := writeWSRequest(ctx, conn, frame); err != nil {
 		return result, err
 	}
 
@@ -261,14 +270,14 @@ func (x *wsExchange) readLoop(ctx context.Context) (*StreamResult, error) {
 		deliveryEvent := failureEventForDelivery(event, failure)
 
 		responseID := ExtractResponseID(decoded)
-		x.observeEvent(event, failure, responseID, messageType)
+		x.observeEvent(ctx, event, failure, responseID, messageType)
 		ready := x.readyToCommit(ctx, event, failure, responseID)
 		var record *session.Record
 		if ready {
 			record = x.client.completedRecord(x.request, x.connection, x.key, responseID)
 			// Bound the shared write before terminal delivery. A late shared record
 			// alone can never pass the live socket's post-callback ready check.
-			x.client.commitShared(ctx, record)
+			x.client.commitShared(cancelDrainDeliveryContext(ctx), record)
 		}
 		if err := x.deliverEvent(ctx, deliveryEvent, failure); err != nil {
 			return x.result, err
@@ -323,9 +332,9 @@ func (x *wsExchange) readError(ctx context.Context, err error, idle time.Duratio
 	}
 }
 
-func (x *wsExchange) observeEvent(event *Event, failure error, responseID string, messageType int) {
+func (x *wsExchange) observeEvent(ctx context.Context, event *Event, failure error, responseID string, messageType int) {
 	if x.control != nil {
-		if IsTerminal(event.Type) || failure != nil {
+		if IsTerminal(event.Type) || failure != nil || cancelDrainAbandoned(ctx) {
 			x.control.clear()
 			x.control.flush(x.request.Sink)
 		} else if responseID != "" {
@@ -348,7 +357,7 @@ func (x *wsExchange) observeEvent(event *Event, failure error, responseID string
 }
 
 func (x *wsExchange) finishTerminal(ctx context.Context, ready bool, responseID string, decoded map[string]any, record *session.Record) {
-	if ready && ctx.Err() == nil && !x.connection.isDead() {
+	if ready && ctx.Err() == nil && !cancelDrainAbandoned(ctx) && !x.connection.isDead() {
 		// Only a successfully delivered terminal may advance local readiness.
 		x.connection.lastResponseID = responseID
 		var baseline *wsContinuation
@@ -480,7 +489,7 @@ func (c *Client) validWSContinuation(req *Request, r *session.Record) bool {
 }
 
 func (x *wsExchange) readyToCommit(ctx context.Context, event *Event, failure error, responseID string) bool {
-	return failure == nil && (successfulTerminal(event) || interruptedTerminal(event)) && responseID != "" && ctx.Err() == nil && !x.connection.isDead()
+	return failure == nil && (successfulTerminal(event) || interruptedTerminal(event)) && responseID != "" && ctx.Err() == nil && !cancelDrainAbandoned(ctx) && !x.connection.isDead()
 }
 
 func wsHandshakeHeaders(source http.Header) http.Header {
@@ -517,10 +526,13 @@ func (c *Client) releaseWSConnection(ctx context.Context, key string, conn *wsCo
 	c.pool.discard(key, conn)
 }
 
-func writeWSRequest(conn *wsConn, frame []byte) error {
+func writeWSRequest(ctx context.Context, conn *wsConn, frame []byte) error {
 	if err := conn.socket.SetWriteDeadline(time.Now().Add(StreamWriteTimeout)); err != nil {
 		conn.markDead()
 		return &transportError{err: fmt.Errorf("upstream: ws write deadline: %w", err), transport: "websocket", requestNotSent: true}
+	}
+	if err := beginWSDrainSend(ctx); err != nil {
+		return &transportError{err: err, transport: "websocket", requestNotSent: true}
 	}
 	// A failed write can still have sent some or all of response.create. From this
 	// point on, requestNotSent must remain false, regardless of observed events.
@@ -534,7 +546,6 @@ func writeWSRequest(conn *wsConn, frame []byte) error {
 
 func (c *Client) observeWSRequest(req *Request, frame []byte) {
 	if req.Sink != nil {
-		req.Sink.OnRequestHeaders(c.cfg.WSURL, req.WSHeaders)
 		req.Sink.OnRequestBody(frame, false)
 		req.Sink.OnFrame("out", "ws_frame", "response.create", frame, nil)
 	}

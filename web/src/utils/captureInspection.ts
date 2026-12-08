@@ -150,6 +150,23 @@ export function frameSnapshot(frame?: CaptureFrame): CaptureSnapshot {
     return missing()
 }
 
+// Capture counters predate nullable usage. Only a cancelled, all-zero record
+// needs the recorded upstream response to distinguish missing usage from zero.
+export function captureTokensUnknown(capture: Capture): boolean {
+    if (capture.outcome !== 'aborted' || [capture.prompt_tokens, capture.completion_tokens, capture.total_tokens].some(value => value !== 0)) return false
+    const numericTokenFields = ['input_tokens', 'prompt_tokens', 'output_tokens', 'completion_tokens', 'total_tokens']
+    return !capture.response_frames.some(frame => {
+        if (frame.dir !== 'in' || !['sse_event', 'ws_frame', 'http_response'].includes(frame.kind)) return false
+        const event = payloadObject(frameSnapshot(frame).value)
+        const response = typeof event?.response === 'object' ? payloadObject(event?.response) : undefined
+        // Never recurse into input, output items, tool arguments, or text deltas.
+        return [event?.usage, response?.usage].some(value => {
+            const usage = typeof value === 'object' ? payloadObject(value) : undefined
+            return usage !== undefined && numericTokenFields.some(key => typeof usage[key] === 'number' && Number.isFinite(usage[key]) && (usage[key] as number) >= 0)
+        })
+    })
+}
+
 export function payloadPreview(value: unknown, limit = Number.POSITIVE_INFINITY) {
     try {
         const text = (typeof value === 'string' ? value : JSON.stringify(value, null, 2)) ?? ''

@@ -7,6 +7,64 @@ import (
 	"testing"
 )
 
+func TestCancelDrainTimeoutConfig(t *testing.T) {
+	if got := Default().Upstream.CancelDrainTimeoutSeconds; got != 180 {
+		t.Fatalf("default cancellation drain = %d, want 180 seconds", got)
+	}
+	const env = "PI_GATEWAY_UPSTREAM_CANCEL_DRAIN_TIMEOUT_SECONDS"
+	for _, tc := range []struct {
+		name, yaml, env string
+		want            int
+	}{
+		{"omitted", "upstream: {}\n", "", 180},
+		{"explicit_zero", "upstream:\n  cancel_drain_timeout_seconds: 0\n", "", 0},
+		{"custom", "upstream:\n  cancel_drain_timeout_seconds: 25\n", "", 25},
+		{"env_disables", "upstream:\n  cancel_drain_timeout_seconds: 25\n", "0", 0},
+		{"env_enables", "upstream:\n  cancel_drain_timeout_seconds: 0\n", "180", 180},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.env != "" {
+				t.Setenv(env, tc.env)
+			}
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tc.yaml), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.Upstream.CancelDrainTimeoutSeconds; got != tc.want {
+				t.Fatalf("cancellation drain = %d, want %d", got, tc.want)
+			}
+		})
+	}
+	for _, value := range []string{"-1", "9223372037"} {
+		t.Run("invalid_duration_"+value, func(t *testing.T) {
+			t.Setenv(env, value)
+			if _, err := Load(""); err == nil {
+				t.Fatal("invalid cancellation drain accepted")
+			}
+		})
+	}
+	t.Run("invalid_env_redacted", func(t *testing.T) {
+		t.Setenv(env, "private-invalid-value")
+		_, err := Load("")
+		if err == nil || !strings.Contains(err.Error(), env) || strings.Contains(err.Error(), "private-invalid-value") {
+			t.Fatalf("invalid integer accepted or leaked: %v", err)
+		}
+	})
+	t.Run("negative_yaml", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("upstream:\n  cancel_drain_timeout_seconds: -1\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "upstream.cancel_drain_timeout_seconds") {
+			t.Fatalf("negative YAML timeout accepted: %v", err)
+		}
+	})
+}
+
 func TestCodexMultiAgentCompatConfig(t *testing.T) {
 	if !Default().Upstream.CodexMultiAgentCompat {
 		t.Fatal("compatibility must be enabled by default")

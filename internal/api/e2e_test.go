@@ -333,7 +333,7 @@ func newHarness(t *testing.T, upstreamHandler http.Handler, transport string) *t
 // tests to inject an independently opened SQLite/PostgreSQL store and session
 // backend. Reopened stores reuse the named fixture without overwriting it. The
 // caller owns the store/session lifecycle.
-func newHarnessWithStore(t *testing.T, upstreamHandler http.Handler, transport string, st *store.Store, sessions session.Store) *testHarness {
+func newHarnessWithStore(t *testing.T, upstreamHandler http.Handler, transport string, st *store.Store, sessions session.Store, configure ...func(*config.Config, *upstream.Config)) *testHarness {
 	t.Helper()
 	ctx := context.Background()
 	reportTestFailure(t, st == nil, func() {
@@ -382,6 +382,9 @@ func newHarnessWithStore(t *testing.T, upstreamHandler http.Handler, transport s
 	cfg.Models.CodexClientVersion = config.DefaultCodexClientVersion
 	cfg.Upstream.BaseURL = upstreamSrv.URL + "/backend-api"
 	cfg.Upstream.Transport = transport
+	// Existing cancellation tests intentionally exercise immediate upstream
+	// cancellation; drain-specific tests opt in through configure below.
+	cfg.Upstream.CancelDrainTimeoutSeconds = 0
 	// Keep the wire assertion focused on headers/body rather than compression.
 	cfg.Upstream.SSEZstd = false
 	cfg.Logging.Level = "error"
@@ -396,13 +399,17 @@ func newHarnessWithStore(t *testing.T, upstreamHandler http.Handler, transport s
 		AffinityTimeout:  3 * time.Second,
 	})
 	upstreamCfg := upstream.Config{
-		SSEURL:     cfg.UpstreamSSEURL(),
-		WSURL:      cfg.UpstreamWSURL(),
-		Originator: "pi",
-		Zstd:       false,
-		Pool:       true,
-		Sessions:   sessions,
-		Logger:     discardLogger(),
+		SSEURL:             cfg.UpstreamSSEURL(),
+		WSURL:              cfg.UpstreamWSURL(),
+		Originator:         "pi",
+		Zstd:               false,
+		Pool:               true,
+		Sessions:           sessions,
+		CancelDrainTimeout: time.Duration(cfg.Upstream.CancelDrainTimeoutSeconds) * time.Second,
+		Logger:             discardLogger(),
+	}
+	for _, apply := range configure {
+		apply(cfg, &upstreamCfg)
 	}
 	upstreamCfg.CompactionKey, err = st.CompactionKey(ctx)
 	reportTestFailure(t, err != nil, func() {

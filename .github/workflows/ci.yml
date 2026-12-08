@@ -49,6 +49,8 @@ jobs:
       - run: npm run build
       - name: Install Chromium for real-browser regression
         run: ./node_modules/.bin/playwright install --with-deps chromium
+      - name: Verify repeated keyboard scrolling
+        run: npm run test:e2e -- e2e/capture-groups.spec.ts --grep '差異閱讀區' --repeat-each=5 --retries=0
       - name: Run rules canvas and capture debugger browser tests
         run: npm run test:e2e
       - name: Upload browser failure diagnostics

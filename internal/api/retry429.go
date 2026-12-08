@@ -72,7 +72,7 @@ func (s *Server) streamWith429RetryWindow(ctx context.Context, p *prepared, req 
 		mayRetry := p.canRetry429(attempt, attempts)
 		maySwitch := mayRetry && s.switchOn429(ctx, p)
 		delivery := &retryDelivery{mayRetry: mayRetry, onEvent: onEvent}
-		result, err := s.upstream.Stream(ctx, req, delivery.onStreamEvent)
+		result, err := s.upstream.Stream(upstream.WithCancelDrainAbort(ctx, s.shutdownCtx), req, delivery.onStreamEvent)
 		now := time.Now()
 		status, message := retryAttemptStatus(err)
 		if status == 429 && mayRetry && !maySwitch && !delivery.delivered && waitCtx == nil {

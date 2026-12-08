@@ -130,9 +130,6 @@ func assertBridgeWire(t *testing.T, body map[string]any) {
 func TestCodexBridgeProtocolMatrix(t *testing.T) {
 	for _, transport := range []string{"sse", "websocket", "websocket-cached", "auto-fallback-sse"} {
 		for _, downstream := range []string{"sse", "json", "ws"} {
-			if transport == "auto-fallback-sse" && downstream == "ws" {
-				continue
-			}
 			t.Run(downstream+"/"+transport, func(t *testing.T) { runCodexBridgeProtocolMatrixCase(t, &transport, &downstream) })
 		}
 	}

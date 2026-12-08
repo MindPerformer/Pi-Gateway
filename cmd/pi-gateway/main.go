@@ -181,6 +181,7 @@ func runGateway(cfg *config.Config) error {
 		Zstd:                  cfg.Upstream.SSEZstd,
 		ConnectTimeout:        time.Duration(cfg.Upstream.ConnectTimeoutSeconds) * time.Second,
 		IdleTimeout:           time.Duration(cfg.Upstream.IdleTimeoutSeconds) * time.Second,
+		CancelDrainTimeout:    time.Duration(cfg.Upstream.CancelDrainTimeoutSeconds) * time.Second,
 		Pool:                  cfg.Upstream.WebsocketPool,
 		Sessions:              sessions,
 		SessionCommitTimeout:  time.Duration(cfg.Redis.CommitTimeoutMS) * time.Millisecond,

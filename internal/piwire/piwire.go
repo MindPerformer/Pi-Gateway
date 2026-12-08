@@ -114,7 +114,9 @@ type HeaderOptions struct {
 	// ClientHeaders contributes only Pi's SDK fingerprint, never credentials or Codex metadata.
 	ClientHeaders http.Header
 	AccessToken   string
-	AccountID     string
+	// AccountID identifies the account. A local chatgpt:<email/uuid> identity
+	// selects SIWC headers and is never forwarded as an upstream account ID.
+	AccountID string
 	// SessionID is the wire session id; empty means no session headers are sent.
 	SessionID  string
 	Originator string
@@ -173,15 +175,13 @@ func BuildSSEHeaders(o HeaderOptions) http.Header {
 // BuildWSHeaders builds the WebSocket handshake header set for the Responses
 // socket.
 //
-// Pi deletes accept/content-type for the WebSocket transport and advertises the
-// responses websockets beta. The `chatgpt-account-id` header is only meaningful on
-// the Codex backend, so it is sent only when the credential actually carries an
-// account id.
+// Identified SIWC accounts use the API handshake without Codex-only headers.
+// Other credentials retain Pi's existing Responses WebSocket handshake shape.
 func BuildWSHeaders(o HeaderOptions) http.Header {
 	h := http.Header{}
 	h.Set("Authorization", "Bearer "+o.AccessToken)
-	if strings.TrimSpace(o.AccountID) != "" {
-		h.Set("chatgpt-account-id", o.AccountID)
+	if accountID := AccountIDForHeader(o.AccountID); accountID != "" {
+		h.Set("chatgpt-account-id", accountID)
 	}
 	h.Set(userAgentHeader, userAgentOr(o.UserAgent))
 	h.Set("OpenAI-Beta", BetaWebSocket)
@@ -190,7 +190,51 @@ func BuildWSHeaders(o HeaderOptions) http.Header {
 		h.Set("session-id", o.SessionID)
 		h.Set("x-client-request-id", o.SessionID)
 	}
+	SanitizeAccountHeaders(h, o.AccountID)
 	return h
+}
+
+// AccountIDForHeader excludes the gateway's synthetic SIWC account identity.
+// SIWC credentials have no Codex workspace ID; chatgpt:<email/uuid> exists only
+// to identify their database row and must not become an upstream account header.
+func AccountIDForHeader(accountID string) string {
+	accountID = strings.TrimSpace(accountID)
+	if localChatGPTAccountID(accountID) {
+		return ""
+	}
+	return accountID
+}
+
+// SanitizeAccountHeaders enforces the SIWC credential boundary after header
+// rules, including already persisted profiles. It removes Codex-only headers
+// only for an identified local SIWC account, and never forwards a local identity
+// as an account header. Other credential identities retain their header policy.
+func SanitizeAccountHeaders(headers http.Header, accountID string) {
+	siwc := localChatGPTAccountID(accountID)
+	for name, values := range headers {
+		if siwc && (strings.EqualFold(name, "originator") || strings.EqualFold(name, "openai-beta") || strings.EqualFold(name, "chatgpt-account-id")) {
+			delete(headers, name)
+			continue
+		}
+		if !strings.EqualFold(name, "chatgpt-account-id") {
+			continue
+		}
+		var allowed []string
+		for _, value := range values {
+			if accountID := AccountIDForHeader(value); accountID != "" {
+				allowed = append(allowed, accountID)
+			}
+		}
+		if len(allowed) == 0 {
+			delete(headers, name)
+		} else {
+			headers[name] = allowed
+		}
+	}
+}
+
+func localChatGPTAccountID(accountID string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(accountID)), "chatgpt:")
 }
 
 func originatorOr(v string) string {

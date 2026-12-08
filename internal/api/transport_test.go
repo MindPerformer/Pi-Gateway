@@ -154,8 +154,8 @@ func TestResolveTransportNilAccountUsesGlobalDefault(t *testing.T) {
 	key := &store.APIKey{Transport: "auto"}
 	{
 		got := s.resolveTransport(&store.Settings{UpstreamTransport: "sse"}, key, nil, "ws")
-		reportTestFailure(t, got != "websocket-cached", func() {
-			t.Errorf("key auto with ws client = %q, want websocket-cached", got)
+		reportTestFailure(t, got != "auto", func() {
+			t.Errorf("key auto with ws client = %q, want auto", got)
 		})
 	}
 }

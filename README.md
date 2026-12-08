@@ -149,9 +149,15 @@ Fast 与 Ultrafast 均纳入计算；Ultrafast 的日期分段按请求发生时
 服务档位和官方已用比例决定。
 
 客户端取消后，已收到的真实 usage 仍会记录并结算，包括部分上游在中途帧返回的累计用量。
+普通 Responses 生成请求在客户端断开后，默认继续读取已经发出的上游请求，
+最多收尾 180 秒，以取得终态真实用量；
+期间不再向客户端发送、不重发生成，模型仍可能继续生成并消耗额度。
+收尾期间到达的真实 usage 仍按该请求结算一次，请求状态保持“已取消”。
+`upstream.cancel_drain_timeout_seconds` 可调整总收尾上限，设为 `0` 恢复立即取消；
+收到字节或心跳不会延长该总上限，服务关闭会立即终止收尾。
 始终未收到 usage 的请求保留“已取消”记录，Token 和费用为未知，本地 Key 预算暂不结算；
 上游实际消耗仍以官方结算为准。此类未知用量不用于外推整周期金额，也不会根据可见文字
-伪造缓存命中、推理 Token 或实际账单。网关不会为补取 usage 而在取消后继续完整生成。
+推算缓存命中、推理 Token 或将其当作实际账单。
 
 ## 快速开始
 
@@ -296,6 +302,14 @@ curl -N http://127.0.0.1:8317/v1/responses \
 
 上游协议由账号设置优先决定，其次使用 Key 或全局配置；下游使用 WebSocket 不代表上游也必须使用 WebSocket。`passthrough`
 模式才会按客户端协议选择上游。
+
+SIWC WebSocket 使用 `wss://api.openai.com/v1/responses`，一条连接串行处理请求，
+不发送该订阅路由不支持的 `stream_id` 或 HTTP 专用的 `stream_options`。
+`auto`、账号 WS 及两种 WebSocket 模式在握手不支持、连接失败等明确未发送
+`response.create` 的情况下回退 HTTP/SSE；客户端仍可继续通过 WebSocket 接收事件。
+401、429 和重定向保留原错误；已发送或可能已发送的请求、依赖原连接的
+`previous_response_id` 不会跨传输重放。抓包与用量记录显示最终实际传输并保留回退线索。
+账号页面明确选择 WebSocket 的协议测试不会回退，避免 HTTP 成功被误判为 WebSocket 可用。
 
 Codex 的 `response.interrupt` 控制帧会即时发送到活动响应占用的原上游 WebSocket，
 要求 `response_id` 匹配且 `mode` 为 `discard_partial_items`；重复中断只发送一次。

@@ -65,7 +65,14 @@ func (l *wsLifecycle) shutdown(ctx context.Context) error {
 
 // Shutdown cancels WebSockets and waits for their account/usage cleanup. It is
 // independent of the HTTP listener and safe to invoke concurrently or repeatedly.
-func (s *Server) Shutdown(ctx context.Context) error { return s.lifecycle.shutdown(ctx) }
+func (s *Server) Shutdown(ctx context.Context) error {
+	// A client disconnect may keep an existing generation alive for billing,
+	// but service shutdown always aborts those reads immediately.
+	if s.shutdownStop != nil {
+		s.shutdownStop()
+	}
+	return s.lifecycle.shutdown(ctx)
+}
 
 // Close provides bounded cleanup for the application lifecycle.
 func (s *Server) Close() {

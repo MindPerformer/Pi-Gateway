@@ -248,7 +248,11 @@ func (run *phaseExecution) matchFailure(ctx context.Context, rule compiledRule, 
 	if errors.As(err, &missing) {
 		return err
 	}
-	if ctx.Err() != nil || rule.raw.OnError != OnErrorSkipRule {
+	ctxErr := ctx.Err()
+	if ctxErr != nil && errors.Is(err, ctxErr) {
+		return ctxErr
+	}
+	if ctxErr != nil || rule.raw.OnError != OnErrorSkipRule {
 		return prefixError(rule.path+"/when", err)
 	}
 	return nil
@@ -349,14 +353,15 @@ func (run *ruleExecution) rollback(ctx context.Context) error {
 		}
 	}
 	run.phase.collector.merge(run.pending)
-	if ctx.Err() != nil {
-		return ctx.Err()
+	ctxErr := ctx.Err()
+	if ctxErr != nil && errors.Is(run.actionErr, ctxErr) {
+		return ctxErr
 	}
 	var missing *MissingInputError
 	if errors.As(run.actionErr, &missing) {
 		return run.actionErr
 	}
-	if run.rule.raw.OnError == OnErrorSkipRule {
+	if ctxErr == nil && run.rule.raw.OnError == OnErrorSkipRule {
 		return nil
 	}
 	return prefixError(run.errorPath, run.actionErr)

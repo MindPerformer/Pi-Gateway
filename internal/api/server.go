@@ -51,6 +51,8 @@ type Server struct {
 	wsMaxAge     time.Duration
 	lifecycle    wsLifecycle
 	catalogCache *modelCatalogCache
+	shutdownCtx  context.Context
+	shutdownStop context.CancelFunc
 }
 
 // Options configures the data-plane server.
@@ -79,6 +81,7 @@ func New(opts Options) *Server {
 	if opts.WSConnectionMaxAge <= 0 {
 		opts.WSConnectionMaxAge = time.Hour
 	}
+	shutdownCtx, shutdownStop := context.WithCancel(context.Background())
 	return &Server{
 		cfg:          opts.Config,
 		store:        opts.Store,
@@ -92,6 +95,8 @@ func New(opts Options) *Server {
 		logger:       logger,
 		wsMaxAge:     opts.WSConnectionMaxAge,
 		catalogCache: newModelCatalogCache(opts.CatalogCache, opts.CatalogTTL, opts.CatalogTimeout, logger),
+		shutdownCtx:  shutdownCtx,
+		shutdownStop: shutdownStop,
 	}
 }
 
@@ -260,9 +265,6 @@ func normalizeTransport(configured, clientTransport string) string {
 		}
 		return "sse"
 	case "auto":
-		if clientTransport == "ws" {
-			return cachedWebSocketTransport
-		}
 		return "auto"
 	default:
 		return configured
@@ -348,6 +350,13 @@ type responseHeaderSink struct {
 	prepared *prepared
 }
 
+func (s *responseHeaderSink) OnRequestHeaders(url string, headers http.Header) {
+	// A new attempt must not inherit a previous upgrade's request ID or retry
+	// hints if it fails before receiving its own HTTP response headers.
+	s.prepared.ResponseHeaders = nil
+	s.Sink.OnRequestHeaders(url, headers)
+}
+
 func (s *responseHeaderSink) OnResponseHeaders(status int, headers http.Header) {
 	// Replace rather than merge: a retry/fallback response supersedes its predecessor.
 	s.prepared.ResponseHeaders = safeRetryHeaders(headers)
@@ -398,6 +407,9 @@ func (s *Server) finish(ctx context.Context, p *prepared, outcome string, err er
 		msg := ""
 		if err != nil {
 			msg = err.Error()
+			if p.Usage.status == 0 {
+				p.Usage.status = errorFromUpstream(err).Status
+			}
 		}
 		p.Usage.finalize(ctx, outcome, msg)
 	}
@@ -452,11 +464,11 @@ func writeError(w http.ResponseWriter, e *apiError) {
 	writeJSON(w, e.Status, payload)
 }
 
-func writeJSON(w http.ResponseWriter, status int, payload any) {
+func writeJSON(w http.ResponseWriter, status int, payload any) error {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	enc := json.NewEncoder(w)
-	_ = enc.Encode(payload)
+	return enc.Encode(payload)
 }
 
 func orDefault(v, fallback any) any {
@@ -503,7 +515,7 @@ func errorFromUpstream(err error, responseHeaders ...http.Header) (apiErr *apiEr
 	if errors.As(err, &failure) {
 		return failureAPIError(failure)
 	}
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) || isDownstreamClosed(err) {
 		return &apiError{Status: 499, Message: "client closed request", Type: "cancelled", Code: "client_closed_request"}
 	}
 	var netErr net.Error

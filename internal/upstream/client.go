@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"pi-gateway/internal/codexbridge"
 	"pi-gateway/internal/egress"
 	"pi-gateway/internal/session"
@@ -58,6 +60,9 @@ type Config struct {
 	ConnectTimeout time.Duration
 	// IdleTimeout bounds the gap between upstream events.
 	IdleTimeout time.Duration
+	// CancelDrainTimeout bounds total usage collection after a dispatched
+	// generation loses its downstream. Zero disables cancellation draining.
+	CancelDrainTimeout time.Duration
 	// Pool reuses WebSocket connections within an authenticated owner and identity.
 	Pool                  bool
 	Sessions              session.Store
@@ -111,6 +116,8 @@ type Client struct {
 	pool         *wsPool
 	instanceID   string
 	commits      chan struct{}
+	closeCtx     context.Context
+	closeCancel  context.CancelFunc
 }
 
 // New builds an upstream client.
@@ -139,7 +146,8 @@ func New(cfg Config, factory *egress.Factory) *Client {
 	if cfg.MaxPoolConnections <= 0 {
 		cfg.MaxPoolConnections = 256
 	}
-	c := &Client{cfg: cfg, factory: factory, instanceID: newConnectionID()}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
+	c := &Client{cfg: cfg, factory: factory, instanceID: newConnectionID(), closeCtx: closeCtx, closeCancel: closeCancel}
 	c.compactCodec = newCompactionCodec(cfg.CompactionKey)
 	c.pool = newWSPool(cfg.IdleTimeout, cfg.Logger)
 	c.commits = make(chan struct{}, cfg.MaxPoolConnections)
@@ -150,7 +158,10 @@ func New(cfg Config, factory *egress.Factory) *Client {
 }
 
 // Close releases pooled connections.
-func (c *Client) Close() { c.pool.closeAll() }
+func (c *Client) Close() {
+	c.closeCancel()
+	c.pool.closeAll()
+}
 
 // Request describes one upstream call.
 type Request struct {
@@ -184,6 +195,9 @@ type Request struct {
 	AccountID int64
 	// Transport is one of: sse, websocket, websocket-cached, auto.
 	Transport string
+	// DisableTransportFallback keeps explicit protocol diagnostics on WebSocket
+	// so HTTP success cannot masquerade as a successful socket probe.
+	DisableTransportFallback bool
 	// Sink receives wire observations.
 	Sink Sink
 	// PreviousResponseID is echoed for logging/pooling decisions.
@@ -203,11 +217,26 @@ type StreamResult struct {
 //
 // Transport behaviour mirrors Pi:
 //   - sse:              POST to the responses endpoint, stream SSE events
-//   - websocket:        a fresh WebSocket connection per request
-//   - websocket-cached: a pooled WebSocket connection reused across turns
+//   - websocket:        prefer a fresh WebSocket connection per request
+//   - websocket-cached: prefer a pooled WebSocket connection reused across turns
 //   - auto:             websocket-cached, falling back to SSE only for allowed
 //     setup failures known to precede sending response.create
+//
+// All WebSocket preferences may fall back on those same pre-send setup failures.
+// Once response.create may have been sent, no transport change can replay it.
 func (c *Client) Stream(ctx context.Context, req *Request, onEvent func(*Event) error) (*StreamResult, error) {
+	if c.cfg.CancelDrainTimeout > 0 && !req.Compact {
+		drain := newCancelDrain(ctx, c.cfg.CancelDrainTimeout, c.closeCtx)
+		result, err := c.stream(drain.ctx, req, drain.wrap(onEvent))
+		return result, drain.finish(err)
+	}
+	return c.stream(ctx, req, onEvent)
+}
+
+func (c *Client) stream(ctx context.Context, req *Request, onEvent func(*Event) error) (*StreamResult, error) {
+	if err := cancelDrainSendError(ctx); err != nil {
+		return nil, err
+	}
 	if !req.CodexBridge.Valid() {
 		return nil, &ContinuationError{Cause: session.ErrInvalid}
 	}
@@ -249,30 +278,32 @@ func (c *Client) Stream(ctx context.Context, req *Request, onEvent func(*Event) 
 	case "sse":
 		return c.streamSSE(ctx, req, onEvent)
 	case "websocket":
-		return c.streamWS(ctx, req, onEvent, false)
+		return c.streamWSOrSSE(ctx, req, onEvent, false)
 	case "websocket-cached":
-		return c.streamWS(ctx, req, onEvent, true)
+		return c.streamWSOrSSE(ctx, req, onEvent, true)
 	case "auto", "":
-		res, err := c.streamWS(ctx, req, onEvent, true)
-		if err == nil {
-			return res, nil
-		}
-		if ctx.Err() != nil || !canFallbackToSSE(err) {
-			return res, err
-		}
-		c.cfg.Logger.Warn("websocket transport failed; falling back to SSE", "error", err)
-		if sink := req.Sink; sink != nil {
-			sink.OnFrame("out", "transport", "fallback_sse", []byte(err.Error()), nil)
-		}
-		res, sseErr := c.streamSSE(ctx, req, onEvent)
-		if sseErr != nil {
-			return nil, sseErr
-		}
-		res.FallbackFrom = "websocket"
-		return res, nil
+		return c.streamWSOrSSE(ctx, req, onEvent, true)
 	default:
 		return c.streamSSE(ctx, req, onEvent)
 	}
+}
+
+func (c *Client) streamWSOrSSE(ctx context.Context, req *Request, onEvent func(*Event) error, usePool bool) (*StreamResult, error) {
+	res, err := c.streamWS(ctx, req, onEvent, usePool)
+	if err == nil || req.DisableTransportFallback || cancelDrainSendError(ctx) != nil || !canFallbackToSSE(err) {
+		return res, err
+	}
+	c.cfg.Logger.Warn("websocket transport failed; falling back to SSE", "error", err)
+	if sink := req.Sink; sink != nil {
+		sink.OnFrame("out", "transport", "fallback_sse", []byte(err.Error()), nil)
+	}
+	// req.Body still contains the complete original HTTP request, never a cached
+	// socket delta or response.create envelope. Keep the same account and proxy.
+	res, err = c.streamSSE(ctx, req, onEvent)
+	if res != nil {
+		res.FallbackFrom = "websocket"
+	}
+	return res, err
 }
 
 // transportError annotates a transport failure with how far the stream got.
@@ -289,8 +320,9 @@ func (e *transportError) Error() string { return e.err.Error() }
 func (e *transportError) Unwrap() error { return e.err }
 
 // canFallbackToSSE is deliberately fail-closed: no observed events does not prove
-// that the upstream did not execute the request. Only pre-send connection errors
-// and HTTP 5xx handshake responses are eligible; protocol and 4xx errors are not.
+// that the upstream did not execute the request. A rejected HTTP upgrade proves
+// response.create was not sent. Allow transport/upgrade failures while preserving
+// authentication, rate-limit and redirect failures for the normal error path.
 func canFallbackToSSE(err error) bool {
 	var transport *transportError
 	if !errors.As(err, &transport) || transport.transport != "websocket" || !transport.requestNotSent || transport.eventsEmitted {
@@ -301,10 +333,49 @@ func canFallbackToSSE(err error) bool {
 	}
 	var failure *FailureError
 	if errors.As(err, &failure) {
+		// Keep concrete request, account, model and quota rejections intact.
+		// A transport preference must not hide their diagnostics with a retry.
+		if failure.Status >= 400 && failure.Status < 500 && semanticWSRejection(failure) {
+			return false
+		}
+		switch failure.Status {
+		case http.StatusOK, http.StatusBadRequest, http.StatusForbidden,
+			http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUpgradeRequired:
+			return true
+		}
 		return failure.Status >= 500 && failure.Status <= 599
 	}
 	var networkError net.Error
-	return errors.As(err, &networkError) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+	return errors.As(err, &networkError) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, websocket.ErrBadHandshake)
+}
+
+func semanticWSRejection(failure *FailureError) bool {
+	code := strings.ToLower(strings.TrimSpace(failure.Code))
+	if strings.HasPrefix(code, "subscription_sharing_") || strings.HasPrefix(code, "account_") {
+		return true
+	}
+	switch code {
+	case "unknown_parameter", "invalid_parameter", "unsupported_parameter",
+		"model_not_found", "model_not_available", "unsupported_model", "context_length_exceeded",
+		"insufficient_quota", "rate_limit_exceeded", "permission_denied", "content_policy_violation":
+		return true
+	}
+	var payload struct {
+		Error struct {
+			Type  string `json:"type"`
+			Param string `json:"param"`
+		} `json:"error"`
+	}
+	if jsonUnmarshalBytes(failure.Payload, &payload) == nil {
+		if payload.Error.Param != "" {
+			return true
+		}
+		switch payload.Error.Type {
+		case "authentication_error", "permission_error", "rate_limit_error":
+			return true
+		}
+	}
+	return false
 }
 
 // IsFailureError reports whether the error contains a structured upstream failure.
@@ -361,6 +432,9 @@ func nextSSEWithTimeout(ctx context.Context, sse *SSEReader, idle time.Duration,
 }
 
 func (c *Client) streamSSE(ctx context.Context, req *Request, onEvent func(*Event) error) (*StreamResult, error) {
+	if err := cancelDrainSendError(ctx); err != nil {
+		return nil, err
+	}
 	requestCtx, cancelRequest := context.WithCancel(ctx)
 	defer cancelRequest()
 
@@ -376,11 +450,14 @@ func (c *Client) streamSSE(ctx context.Context, req *Request, onEvent func(*Even
 		sink.OnRequestBody(req.Body, compressed)
 	}
 
-	httpReq, err := http.NewRequestWithContext(requestCtx, http.MethodPost, c.cfg.SSEURL, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(httpCancelDrainContext(requestCtx), http.MethodPost, c.cfg.SSEURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("upstream: build request: %w", err)
 	}
 	httpReq.Header = headers
+	if err := cancelDrainSendError(ctx); err != nil {
+		return nil, err
+	}
 
 	resp, err := client.Do(httpReq)
 	if err != nil {

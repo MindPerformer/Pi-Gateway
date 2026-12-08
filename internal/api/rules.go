@@ -169,6 +169,9 @@ func (p *prepared) applyResponseEventRules(ctx context.Context, event *upstream.
 	result, err := p.RuleEngine.Apply(ctx, rules.PhaseResponseEvent, p.ruleInput(event.Data, event.Type))
 	p.recordRuleResult(result, eventID, event.Type, event.Data["sequence_number"])
 	if err != nil {
+		if canceled := ctx.Err(); canceled != nil && errors.Is(err, canceled) {
+			return nil, canceled
+		}
 		return nil, ruleAPIError("response rule evaluation failed")
 	}
 	if result.Dropped {
@@ -209,6 +212,9 @@ func (p *prepared) applyResponseBodyRules(ctx context.Context, body map[string]a
 	result, err := p.RuleEngine.Apply(ctx, rules.PhaseResponseBody, input)
 	p.recordRuleResult(result, strconv.FormatInt(p.RuleEventSeq, 10), "response", nil)
 	if err != nil {
+		if canceled := ctx.Err(); canceled != nil && errors.Is(err, canceled) {
+			return nil, canceled
+		}
 		return nil, ruleAPIError("response body rule evaluation failed")
 	}
 	if !result.Changed {

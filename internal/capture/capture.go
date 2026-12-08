@@ -5,6 +5,7 @@ package capture
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -150,6 +151,16 @@ func (r *Recorder) OnRequestHeaders(rawURL string, headers http.Header) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.cap.URL = rawURL
+	r.cap.Status = 0
+	r.cap.ResponseHeaders = nil
+	if endpoint, err := url.Parse(rawURL); err == nil {
+		switch endpoint.Scheme {
+		case "http", "https":
+			r.cap.UpstreamTransport = "sse"
+		case "ws", "wss":
+			r.cap.UpstreamTransport = "websocket"
+		}
+	}
 	if r.includeHeaders {
 		r.cap.RequestHeaders = r.clipHeadersLocked(headers)
 	}

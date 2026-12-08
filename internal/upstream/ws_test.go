@@ -291,6 +291,7 @@ func TestBuildWSFrameFiltersOnlyTopLevelTransportFields(t *testing.T) {
 		{name: "whitespace", body: " \n\t ", want: `{"type":"response.create"}`},
 		{name: "empty_object", body: " { \n } ", want: `{"type":"response.create"}`},
 		{name: "only_transport_fields", body: `{"stream":true,"background":false}`, want: `{"type":"response.create"}`},
+		{name: "siwc_implicit_lane", body: `{"model":"m","stream_id":"main","stream_options":{"include_usage":true},"store":false,"input":[{"role":"user","content":"hi"}]}`, want: `{"type":"response.create","model":"m","store":false,"input":[{"role":"user","content":"hi"}]}`},
 		{name: "false_and_null", body: `{"stream":false,"background":null,"store":false,"generate":false,"extension":null}`, want: `{"type":"response.create","store":false,"generate":false,"extension":null}`},
 		{name: "transport_values", body: `{"stream":{"nested":true},"background":[1],"model":"m"}`, want: `{"type":"response.create","model":"m"}`},
 		{name: "escaped_key", body: `{"str\u0065am":true,"model":"m"}`, want: `{"type":"response.create","model":"m"}`},

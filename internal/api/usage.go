@@ -71,8 +71,17 @@ type usageSink struct {
 
 func (s *usageSink) OnRequestHeaders(url string, h http.Header) {
 	s.t.noteUpstreamStart(time.Now())
+	// The last attempted transport owns the status, even when it fails before
+	// response headers arrive. Do not carry a rejected upgrade into that attempt.
+	s.t.status = 0
 	if endpoint, err := neturl.Parse(url); err == nil {
 		s.t.upstreamHost = strings.ToLower(endpoint.Hostname())
+		switch endpoint.Scheme {
+		case "http", "https":
+			s.t.upstreamTransport = "sse"
+		case "ws", "wss":
+			s.t.upstreamTransport = "websocket"
+		}
 	}
 	s.Sink.OnRequestHeaders(url, h)
 }
@@ -196,9 +205,9 @@ func (t *usageTracker) noteUpstreamStart(now time.Time) {
 
 func (t *usageTracker) noteHeaders(status int, now time.Time) {
 	t.markSent()
-	if t.status == 0 {
-		t.status = status
-	}
+	// A failed WebSocket upgrade can be followed by a successful HTTP request.
+	// Keep the final attempt's status while retaining the first header timing.
+	t.status = status
 	if t.upstreamStartMS != 0 && t.headersMS == 0 {
 		if d := now.UnixMilli() - t.upstreamStartMS; d > 0 {
 			t.headersMS = d
@@ -414,6 +423,12 @@ func (t *usageTracker) finalize(ctx context.Context, outcome string, errText str
 	if sendState == "" {
 		sendState = "not_sent"
 	}
+	status := t.status
+	if outcome == store.OutcomeAborted {
+		// Late upstream usage may arrive with HTTP 200/completed after the client
+		// leaves. Settlement must not turn that cancelled request into a success.
+		status = 499
+	}
 
 	rec := &store.UsageRecord{
 		RequestID:            t.requestID,
@@ -426,7 +441,7 @@ func (t *usageTracker) finalize(ctx context.Context, outcome string, errText str
 		RequestKind:          t.requestKind,
 		UpstreamTransport:    t.upstreamTransport,
 		Outcome:              usageOutcome(outcome),
-		StatusCode:           t.status,
+		StatusCode:           status,
 		ErrorMessage:         errText,
 		UpstreamSendState:    sendState,
 		HeadersMS:            t.headersMS,

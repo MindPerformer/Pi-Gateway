@@ -213,7 +213,10 @@ func (s *Server) handleTestAccountModel(w http.ResponseWriter, r *http.Request) 
 	session := "admin-test-" + uuid.NewString()
 	headers := accounts.ModelHeaderOptions(s.cfg, userAgent, token, upstreamAccountID, session)
 	req := &upstream.Request{
-		ProxyURL: account.ProxyURL, SSEHeaders: piwire.BuildSSEHeaders(headers), WSHeaders: piwire.BuildWSHeaders(headers),
+		// A transport diagnostic must prove the selected protocol works. A
+		// successful HTTP fallback is not evidence that WebSocket is available.
+		DisableTransportFallback: result.Transport != "auto",
+		ProxyURL:                 account.ProxyURL, SSEHeaders: piwire.BuildSSEHeaders(headers), WSHeaders: piwire.BuildWSHeaders(headers),
 		Body: built.JSON, SessionID: session, AccountID: account.ID, Transport: result.Transport,
 	}
 	collector := modelTestCollector{started: started, result: &result}

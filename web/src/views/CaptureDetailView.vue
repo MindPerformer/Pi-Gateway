@@ -6,7 +6,7 @@ import { api } from '../api/client'
 import type { Capture, CaptureFrame, CaptureRuleTrace } from '../api/types'
 import { useToastStore, formatBytes, formatDuration, formatTime } from '../stores/ui'
 import { useI18n } from '../i18n'
-import { captureRows, groupCaptureRows, frameSnapshot, hopProtocol, payloadPreview, requestSnapshots, responseHeaderSnapshots, ruleSources } from '../utils/captureInspection'
+import { captureRows, captureTokensUnknown, groupCaptureRows, frameSnapshot, hopProtocol, payloadPreview, requestSnapshots, responseHeaderSnapshots, ruleSources } from '../utils/captureInspection'
 import Badge from '../components/Badge.vue'
 import JsonViewer from '../components/JsonViewer.vue'
 import CaptureDiff from '../components/capture/CaptureDiff.vue'
@@ -50,6 +50,7 @@ watch(() => route.params.id, load, { immediate: true })
 onBeforeUnmount(() => { version++ })
 const request = computed(() => capture.value ? requestSnapshots(capture.value) : null)
 const responseHeaders = computed(() => capture.value ? responseHeaderSnapshots(capture.value) : null)
+const tokensUnknown = computed(() => capture.value ? captureTokensUnknown(capture.value) : false)
 const rows = computed(() => capture.value ? captureRows(capture.value, compact.value) : [])
 const rowGroups = computed(() => groupCaptureRows(rows.value))
 const visibleGroups = computed(() => rowGroups.value.slice(0, rowLimit.value))
@@ -162,7 +163,7 @@ function downloadJson() {
 				<div class="card summary-item"><span>{{ c('clientProtocol') }}</span><strong>{{ c(hopProtocol(capture, 'client')) }}</strong><small>{{ c('clientStatus') }}：{{ responseHeaders.status || c('unrecorded') }}</small></div>
 				<div class="card summary-item"><span>{{ c('upstreamProtocol') }}</span><strong>{{ c(hopProtocol(capture, 'upstream')) }}</strong><small>{{ c('upstreamStatus') }}：{{ capture.status || c('unrecorded') }}</small></div>
 				<div class="card summary-item"><span>{{ t('capture.duration') }}</span><strong>{{ formatDuration(capture.duration_ms) }}</strong><small>{{ t('capture.firstByte', { value: formatDuration(capture.ttfb_ms) }) }}</small></div>
-				<div class="card summary-item"><span>{{ t('capture.tokens') }}</span><strong>{{ capture.total_tokens }}</strong><small>{{ t('capture.tokensDetail', { in: capture.prompt_tokens, out: capture.completion_tokens }) }}</small></div>
+				<div class="card summary-item"><span>{{ t('capture.tokens') }}</span><strong>{{ tokensUnknown ? '—' : capture.total_tokens }}</strong><small>{{ t('capture.tokensDetail', { in: tokensUnknown ? '—' : capture.prompt_tokens, out: tokensUnknown ? '—' : capture.completion_tokens }) }}</small></div>
 				<div class="card summary-item"><span>{{ t('capture.requestSize') }}</span><strong>{{ formatBytes(Math.abs(capture.request_bytes)) }}</strong><small>{{ capture.response_id || '—' }}</small></div>
 			</div>
 			<div v-if="capture.error" class="notice notice-error capture-error" role="alert"><Info :size="16" /><p>{{ capture.error }}</p></div>

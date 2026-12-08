@@ -89,9 +89,10 @@ type UpstreamConfig struct {
 	// Transport selects the upstream transport strategy:
 	//   passthrough       - mirror the client (client SSE -> upstream SSE, client WS -> upstream WS)
 	//   sse               - always use the SSE responses endpoint
-	//   websocket         - always open a fresh WebSocket per request
-	//   websocket-cached  - reuse a pooled WebSocket and send incremental input
+	//   websocket         - prefer a fresh WebSocket per request
+	//   websocket-cached  - prefer a pooled WebSocket and send incremental input
 	//   auto              - prefer websocket-cached, fall back to SSE (Pi's default behaviour)
+	// All WebSocket preferences may use SSE after a supported pre-send setup failure.
 	Transport string `yaml:"transport"`
 
 	// CodexMultiAgentCompat adapts recognized Codex collaboration messages and tools.
@@ -108,6 +109,9 @@ type UpstreamConfig struct {
 
 	ConnectTimeoutSeconds int `yaml:"connect_timeout_seconds"`
 	IdleTimeoutSeconds    int `yaml:"idle_timeout_seconds"`
+	// CancelDrainTimeoutSeconds bounds reading an already-submitted response for
+	// late usage after the client leaves. 0 cancels the upstream immediately.
+	CancelDrainTimeoutSeconds int `yaml:"cancel_drain_timeout_seconds"`
 	// RequestTimeoutSeconds explicitly advertises the caller's SDK timeout.
 	// Values <= 0 omit X-Stainless-Timeout; no SDK default is advertised.
 	RequestTimeoutSeconds int `yaml:"request_timeout_seconds"`
@@ -220,6 +224,7 @@ func Default() *Config {
 			WebsocketMaxPoolConnections:    256,
 			ConnectTimeoutSeconds:          15,
 			IdleTimeoutSeconds:             300,
+			CancelDrainTimeoutSeconds:      180,
 			Originator:                     "pi",
 			StainlessOS:                    "Linux",
 			StainlessArch:                  "x64",
@@ -354,6 +359,7 @@ func (c *Config) applyLimitEnv() error {
 		"PI_GATEWAY_REDIS_MAX_RECORD_BYTES":                  &c.Redis.MaxRecordBytes,
 		"PI_GATEWAY_REDIS_CATALOG_TTL_SECONDS":               &c.Redis.CatalogTTLSeconds,
 		"PI_GATEWAY_UPSTREAM_WEBSOCKET_MAX_POOL_CONNECTIONS": &c.Upstream.WebsocketMaxPoolConnections,
+		"PI_GATEWAY_UPSTREAM_CANCEL_DRAIN_TIMEOUT_SECONDS":   &c.Upstream.CancelDrainTimeoutSeconds,
 	} {
 		if v, ok := os.LookupEnv(name); ok {
 			n, err := strconv.Atoi(v)
@@ -454,6 +460,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Upstream.IdleTimeoutSeconds <= 0 {
 		c.Upstream.IdleTimeoutSeconds = 300
+	}
+	if c.Upstream.CancelDrainTimeoutSeconds < 0 || int64(c.Upstream.CancelDrainTimeoutSeconds) > int64((1<<63-1)/time.Second) {
+		return errors.New("upstream.cancel_drain_timeout_seconds must be non-negative and fit a duration")
 	}
 	if c.OAuth.CallbackPort <= 0 || c.OAuth.CallbackPort > 65535 {
 		c.OAuth.CallbackPort = 1455

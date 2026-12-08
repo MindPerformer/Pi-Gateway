@@ -3,7 +3,6 @@ package admin
 import (
 	"context"
 	"errors"
-	"math"
 	"net/http"
 	"time"
 
@@ -35,16 +34,20 @@ type quotaView struct {
 }
 
 type quotaWindowCost struct {
-	LimitID               string           `json:"limit_id"`
-	Role                  string           `json:"role"`
-	StartAt               int64            `json:"start_at"`
-	AsOf                  int64            `json:"as_of"`
-	Usage                 *store.UsageCost `json:"usage"`
-	EstimatedTotalUSD     *float64         `json:"estimated_total_usd"`
-	EstimatedRemainingUSD *float64         `json:"estimated_remaining_usd"`
-	UnavailableReason     string           `json:"unavailable_reason,omitempty"`
-	// Partial distinguishes a lower-bound projection from a complete estimate,
-	// including the legacy numeric zero when no retained request can be priced.
+	LimitID                   string           `json:"limit_id"`
+	Role                      string           `json:"role"`
+	StartAt                   int64            `json:"start_at"`
+	AsOf                      int64            `json:"as_of"`
+	Usage                     *store.UsageCost `json:"usage"`
+	EstimatedTotalUSD         *float64         `json:"estimated_total_usd"`
+	EstimatedRemainingUSD     *float64         `json:"estimated_remaining_usd"`
+	EstimatedBaseTotalUSD     *float64         `json:"estimated_base_total_usd,omitempty"`
+	EstimatedBaseRemainingUSD *float64         `json:"estimated_base_remaining_usd,omitempty"`
+	EstimateSource            string           `json:"estimate_source,omitempty"`
+	EstimateMethod            string           `json:"estimate_method,omitempty"`
+	PreviousAt                int64            `json:"previous_at,omitempty"`
+	UnavailableReason         string           `json:"unavailable_reason,omitempty"`
+	// Kept for older clients. Incomplete records never produce a projection.
 	Partial bool `json:"partial"`
 	Unknown bool `json:"unknown"`
 }
@@ -85,7 +88,8 @@ func (s *Server) buildQuotaView(ctx context.Context, account *store.Account) quo
 		for _, window := range view.Windows {
 			// Additional buckets do not identify which model requests consumed them.
 			if window.LimitID == "codex" {
-				view.WindowCosts = append(view.WindowCosts, s.buildQuotaWindowCost(ctx, account.ID, window, asOf, store.NowMS()))
+				cost := s.buildQuotaWindowCostForReport(ctx, account.ID, window, snapshot.Report, asOf, store.NowMS(), account.CodexRefreshToken)
+				view.WindowCosts = append(view.WindowCosts, cost)
 			}
 		}
 	}
@@ -93,42 +97,7 @@ func (s *Server) buildQuotaView(ctx context.Context, account *store.Account) quo
 }
 
 func (s *Server) buildQuotaWindowCost(ctx context.Context, accountID int64, window quota.Window, asOf, now int64) quotaWindowCost {
-	cost := quotaWindowCost{LimitID: window.LimitID, Role: window.Role, AsOf: asOf}
-	if window.ResetAt <= 0 || window.WindowSeconds <= 0 || window.WindowSeconds > window.ResetAt/1000 {
-		cost.UnavailableReason = "missing_window"
-		return cost
-	}
-	cost.StartAt = window.ResetAt - window.WindowSeconds*1000
-	if asOf <= 0 || asOf > now || asOf < cost.StartAt || asOf >= window.ResetAt {
-		cost.UnavailableReason = "missing_snapshot"
-		return cost
-	}
-	var err error
-	cost.Usage, err = s.store.AccountUsageCost(ctx, accountID, store.UsageRange{Start: cost.StartAt, End: asOf}, asOf)
-	if cost.Usage != nil {
-		cost.Partial = cost.Usage.UnpricedRequests > 0
-		cost.Unknown = cost.Partial && cost.Usage.PricedRequests == 0
-	}
-	switch {
-	case err != nil:
-		cost.Usage = nil
-		cost.UnavailableReason = "query_failed"
-	case window.ResetAt <= now:
-		cost.UnavailableReason = "expired"
-	case window.UsedPercent <= 0 || window.UsedPercent > 100 || math.IsNaN(window.UsedPercent) || math.IsInf(window.UsedPercent, 0):
-		cost.UnavailableReason = "no_consumption"
-	default:
-		// Missing prices/tokens do not block projection. Unknown requests add no
-		// recorded cost; their count remains available for the detail tooltip.
-		total := float64(cost.Usage.CostMicros) / 1e6 * 100 / window.UsedPercent
-		remaining := total * (100 - window.UsedPercent) / 100
-		if math.IsInf(total, 0) || math.IsNaN(total) {
-			cost.UnavailableReason = "no_consumption"
-			break
-		}
-		cost.EstimatedTotalUSD, cost.EstimatedRemainingUSD = &total, &remaining
-	}
-	return cost
+	return s.buildQuotaWindowCostForReport(ctx, accountID, window, nil, asOf, now)
 }
 
 // handleGetQuota returns the stored snapshot without contacting the upstream.

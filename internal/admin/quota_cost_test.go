@@ -23,6 +23,12 @@ func seedAccountCost(t *testing.T, db *store.Store, seed accountCostSeed) {
 	accountID, start, completed, cost, outcome, sent := seed.accountID, seed.start, seed.completed, seed.cost, seed.outcome, seed.sent
 	t.Helper()
 	record := &store.UsageRecord{AccountID: accountID, StartedAt: start, Model: "gpt-6-sol", RequestKind: "compaction"}
+	// Output-only fixtures keep their declared cost without reaching a long
+	// context band; projections now price tokens instead of the settled bill.
+	if cost != nil {
+		record.InputTokens, record.CachedTokens, record.CacheWriteTokens = ptr(0), ptr(0), ptr(0)
+		record.OutputTokens = ptr(*cost / 10)
+	}
 	id, err := db.StartUsageRecord(context.Background(), record)
 	reportTestFailure(t, err != nil, func() {
 		t.Fatal(err)
@@ -80,11 +86,12 @@ func TestQuotaCostUnavailableAndZero(t *testing.T) {
 		seed                      bool
 		asOf, now, reset, seconds int64
 	}{
-		{"zero cost", "", 25, ptr(0), true, asOf, asOf, start + 18_000_000, 18000},
+		{"zero cost", "no_usage", 25, ptr(0), true, asOf, asOf, start + 18_000_000, 18000},
 		{"exhausted", "", 100, ptr(10_000_000), true, asOf, asOf, start + 18_000_000, 18000},
-		{"unknown price", "", 25, nil, true, asOf, asOf, start + 18_000_000, 18000},
-		{"no history", "", 25, nil, false, asOf, asOf, start + 18_000_000, 18000},
-		{"zero percent", "no_consumption", 0, ptr(10), true, asOf, asOf, start + 18_000_000, 18000},
+		{"unknown price", "unpriced", 25, nil, true, asOf, asOf, start + 18_000_000, 18000},
+		{"no history", "incomplete_history", 25, nil, false, asOf, asOf, start + 18_000_000, 18000},
+		{"zero percent", "low_usage", 0, ptr(10), true, asOf, asOf, start + 18_000_000, 18000},
+		{"small percent", "low_usage", 4.99, ptr(10), true, asOf, asOf, start + 18_000_000, 18000},
 		{"invalid percent", "no_consumption", math.NaN(), ptr(10), true, asOf, asOf, start + 18_000_000, 18000},
 		{"expired", "expired", 25, ptr(10), true, asOf, start + 18_000_000, start + 18_000_000, 18000},
 		{"missing timestamp", "missing_snapshot", 25, ptr(10), true, 0, asOf, start + 18_000_000, 18000},
@@ -98,6 +105,9 @@ func TestQuotaCostUnavailableAndZero(t *testing.T) {
 			if tc.seed {
 				seedAccountCost(t, db, accountCostSeed{accountID: 1, start: start, completed: start + 100, cost: tc.cost, outcome: "succeeded", sent: "sent"})
 			}
+			if tc.name == "exhausted" {
+				seedQuotaReading(t, db, 1, start-1, quota.Window{LimitID: "codex", Role: "primary", UsedPercent: 25, ResetAt: tc.reset, WindowSeconds: tc.seconds})
+			}
 			s := &Server{store: db}
 			got := s.buildQuotaWindowCost(context.Background(), 1, quota.Window{LimitID: "codex", Role: "primary", UsedPercent: tc.percent, ResetAt: tc.reset, WindowSeconds: tc.seconds}, tc.asOf, tc.now)
 			reportTestFailure(t, got.UnavailableReason != tc.want, func() {
@@ -106,9 +116,6 @@ func TestQuotaCostUnavailableAndZero(t *testing.T) {
 			reportTestFailure(t, tc.want != "" && (got.EstimatedTotalUSD != nil || got.EstimatedRemainingUSD != nil), func() {
 				t.Fatalf("unexpected estimate: %+v", got)
 			})
-			reportTestFailure(t, (tc.name == "zero cost" || tc.name == "unknown price" || tc.name == "no history") && (got.EstimatedTotalUSD == nil || *got.EstimatedTotalUSD != 0), func() {
-				t.Fatal("measured zero must remain zero")
-			})
 			reportTestFailure(t, tc.name == "exhausted" && (got.EstimatedRemainingUSD == nil || *got.EstimatedRemainingUSD != 0), func() {
 				t.Fatal("exhausted quota must have zero remaining value")
 			})
@@ -116,7 +123,7 @@ func TestQuotaCostUnavailableAndZero(t *testing.T) {
 	}
 }
 
-func TestQuotaCostProjectsPartialUsage(t *testing.T) {
+func TestQuotaCostDoesNotProjectIncompleteUsage(t *testing.T) {
 	db := newAdminTestStore(t)
 	const start int64 = 1_800_000_000_000
 	const asOf = start + 3_600_000
@@ -124,8 +131,8 @@ func TestQuotaCostProjectsPartialUsage(t *testing.T) {
 	seedAccountCost(t, db, accountCostSeed{accountID: 1, start: start + 200, completed: start + 300, cost: nil, outcome: "succeeded", sent: "sent"})
 	s := &Server{store: db}
 	got := s.buildQuotaWindowCost(t.Context(), 1, quota.Window{LimitID: "codex", Role: "secondary", UsedPercent: 25, ResetAt: start + 604800000, WindowSeconds: 604800}, asOf, asOf+1000)
-	reportTestFailure(t, got.UnavailableReason != "" || got.Usage.UnpricedRequests != 1 || got.EstimatedTotalUSD == nil || *got.EstimatedTotalUSD != 40 || got.EstimatedRemainingUSD == nil || *got.EstimatedRemainingUSD != 30, func() {
-		t.Fatalf("partial usage must still project known cost: %+v", got)
+	reportTestFailure(t, got.UnavailableReason != "unpriced" || got.Usage.UnpricedRequests != 1 || got.EstimatedTotalUSD != nil || got.EstimatedRemainingUSD != nil || got.Partial, func() {
+		t.Fatalf("incomplete usage produced an estimate: %+v", got)
 	})
 }
 

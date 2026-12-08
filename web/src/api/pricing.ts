@@ -2,11 +2,11 @@ import { request } from './client'
 import type { BillingDetails } from './types'
 
 export interface DecimalRates { input: string; cached_input: string; cache_write: string; output: string }
-export type PriceTier = 'standard' | 'flex' | 'fast' | 'long_standard' | 'long_flex' | 'long_fast'
+export type PriceTier = 'standard' | 'flex' | 'fast' | 'ultrafast' | 'long_standard' | 'long_flex' | 'long_fast' | 'long_ultrafast'
 export interface ModelPrice {
     model: string; name?: string; aliases?: string[]
-    standard: DecimalRates | null; flex: DecimalRates | null; fast: DecimalRates | null
-    long_standard: DecimalRates | null; long_flex: DecimalRates | null; long_fast: DecimalRates | null
+    standard: DecimalRates | null; flex: DecimalRates | null; fast: DecimalRates | null; ultrafast: DecimalRates | null
+    long_standard: DecimalRates | null; long_flex: DecimalRates | null; long_fast: DecimalRates | null; long_ultrafast: DecimalRates | null
     context_mode: 'same' | 'custom' | 'unpriced'; context_threshold: number; context_comparison: 'gt' | 'gte'
     disabled: boolean; source?: string; source_id?: string; source_url?: string; note?: string
 }
@@ -52,8 +52,8 @@ export const pricing = {
     recalculate: (body: RecalculateQuery) => post<RecalculateResult>('/recalculate', body),
 }
 export const rateFields = ['input', 'cached_input', 'cache_write', 'output'] as const
-export const priceTiers: PriceTier[] = ['standard', 'flex', 'fast', 'long_standard', 'long_flex', 'long_fast']
+export const priceTiers: PriceTier[] = ['standard', 'flex', 'fast', 'ultrafast', 'long_standard', 'long_flex', 'long_fast', 'long_ultrafast']
 export function emptyRates(): DecimalRates { return {input: '', cached_input: '', cache_write: '', output: ''} }
 export function emptyPrice(model = ''): ModelPrice {
-    return {model, standard: emptyRates(), flex: null, fast: null, long_standard: null, long_flex: null, long_fast: null, context_mode: 'same', context_threshold: 0, context_comparison: 'gt', disabled: false}
+    return {model, standard: emptyRates(), flex: null, fast: null, ultrafast: null, long_standard: null, long_flex: null, long_fast: null, long_ultrafast: null, context_mode: 'same', context_threshold: 0, context_comparison: 'gt', disabled: false}
 }

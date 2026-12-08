@@ -47,12 +47,14 @@ func normalizeModel(model string) string {
 
 func normalizeTier(tier string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(tier)) {
-	case "", "standard", "default":
+	case "", "standard", "default", "auto":
 		return "standard", true
 	case "flex":
 		return "flex", true
 	case "fast", "priority":
 		return "fast", true
+	case "ultrafast":
+		return "ultrafast", true
 	default:
 		return "", false
 	}

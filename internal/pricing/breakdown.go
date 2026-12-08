@@ -1,8 +1,10 @@
 package pricing
 
+import "time"
+
 // Version is stored with the settled bill, so future price changes do not
 // rewrite historical explanations.
-const Version = "model-pricing-v3"
+const Version = "model-pricing-v4-magpie"
 
 type Rates struct {
 	Input       float64 `json:"input"`
@@ -21,6 +23,10 @@ type Breakdown struct {
 	ContextComparison     string        `json:"context_comparison"`
 	Tier                  string        `json:"tier"`
 	TierSource            string        `json:"tier_source"`
+	SentTier              *string       `json:"sent_tier,omitempty"`
+	ServedTier            *string       `json:"served_tier,omitempty"`
+	UpstreamHost          string        `json:"upstream_host,omitempty"`
+	PricedAt              int64         `json:"priced_at,omitempty"`
 	PriceSource           string        `json:"price_source"`
 	UnavailableReason     string        `json:"unavailable_reason,omitempty"`
 	LongContext           bool          `json:"long_context"`
@@ -87,10 +93,26 @@ func missingUsedRates(r Rule, input, cached, write, output int64) bool {
 }
 
 func (s *Snapshot) Explain(model, tier string, overrides map[string]float64, input, cached, write, output int64) Breakdown {
+	return s.ExplainAt(model, tier, overrides, input, cached, write, output, time.Now())
+}
+
+func (s *Snapshot) ExplainAt(model, tier string, overrides map[string]float64, input, cached, write, output int64, at time.Time) Breakdown {
+	return s.explainAt(model, tier, overrides, input, cached, write, output, at, false)
+}
+
+// ExplainBaseAt is the same dated API calculation without context surcharges.
+func (s *Snapshot) ExplainBaseAt(model, tier string, overrides map[string]float64, input, cached, write, output int64, at time.Time) Breakdown {
+	return s.explainAt(model, tier, overrides, input, cached, write, output, at, true)
+}
+
+func (s *Snapshot) explainAt(model, tier string, overrides map[string]float64, input, cached, write, output int64, at time.Time, baseOnly bool) Breakdown {
 	if s == nil {
 		s = BuiltinSnapshot()
 	}
-	d := Breakdown{Version: s.Version(), CatalogVersion: s.Version(), CalculationVersion: Version, Tier: tier, ContextComparison: "gte"}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	d := Breakdown{Version: s.Version(), CatalogVersion: s.Version(), CalculationVersion: Version, Tier: tier, ContextComparison: "gte", PricedAt: at.UnixMilli()}
 	m, found := s.find(model)
 	if !found {
 		d.UnavailableReason = "unknown_model"
@@ -98,12 +120,15 @@ func (s *Snapshot) Explain(model, tier string, overrides map[string]float64, inp
 	}
 	d.Model, d.SourceID, d.SourceURL = m.Model, m.SourceID, m.SourceURL
 	d.PriceSource, d.ContextComparison = m.Source, m.ContextComparison
-	if m.ContextMode != "same" {
+	if m.ContextMode != "same" && !baseOnly {
 		d.ContextThreshold = m.ContextThreshold
 	}
 	var context Rule
 	var haveContext bool
-	if base, _, ok := s.Lookup(model, "standard", overrides); ok {
+	if base, _, ok := s.LookupAt(model, "standard", overrides, at); ok {
+		if baseOnly {
+			base.LongContextThreshold, base.LongContext, base.UnpricedLongContext = 0, nil, false
+		}
 		d.BaseRates, d.BaseDecimalRates = rates(base), ruleDecimalRates(base)
 		baseShort := base
 		baseShort.LongContextThreshold = 0
@@ -119,10 +144,13 @@ func (s *Snapshot) Explain(model, tier string, overrides map[string]float64, inp
 			}
 		}
 	}
-	selected, source, ok := s.Lookup(model, tier, overrides)
+	selected, source, ok := s.LookupAt(model, tier, overrides, at)
 	if !ok {
 		d.UnavailableReason = "unpriced_tier"
 		return d
+	}
+	if baseOnly {
+		selected.LongContextThreshold, selected.LongContext, selected.UnpricedLongContext = 0, nil, false
 	}
 	d.PriceSource = source
 	d.Tier, _ = normalizeTier(tier)

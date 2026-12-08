@@ -177,7 +177,7 @@ func TestRecalculatePreviewApplyQuotaAndOriginalLedgers(t *testing.T) {
 	s := &Server{store: st}
 	window := quota.Window{LimitID: "codex", UsedPercent: 25, ResetAt: start + 18_000_000, WindowSeconds: 18000}
 	before := s.buildQuotaWindowCost(t.Context(), 1, window, start+500, start+1000)
-	if !before.Partial || before.Usage.CostMicros != 0 {
+	if before.Partial || before.EstimatedTotalUSD != nil || before.Usage.CostMicros != 0 {
 		t.Fatalf("before=%+v", before)
 	}
 	body.PreviewToken = p.PreviewToken
@@ -199,10 +199,12 @@ func TestRecalculatePreviewApplyQuotaAndOriginalLedgers(t *testing.T) {
 		t.Fatalf("result=%s", raw)
 	}
 	after := s.buildQuotaWindowCost(t.Context(), 1, window, start+500, start+1000)
-	if after.Usage.CostMicros != *expected.TotalCostMicros || after.Usage.RepricedRequests != 1 || after.Usage.RepricedMicros != *expected.TotalCostMicros || after.Usage.UnpricedRequests != 2 || !after.Partial || after.Unknown {
+	// A manual backfill does not supply maker API prices for an unknown model.
+	// Magpie's quota view never extrapolates the known fraction of a window.
+	if after.Usage.CostMicros != 0 || after.Usage.UnpricedRequests != 4 || after.Partial || !after.Unknown {
 		t.Fatalf("after=%+v usage=%+v", after, after.Usage)
 	}
-	if after.EstimatedTotalUSD == nil || *after.EstimatedTotalUSD != float64(*expected.TotalCostMicros)/1e6*4 {
+	if after.EstimatedTotalUSD != nil {
 		t.Fatalf("quota estimate=%+v", after)
 	}
 	final, _, err := st.ListUsageRecords(t.Context(), store.UsageFilter{Limit: 100})

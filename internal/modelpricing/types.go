@@ -98,6 +98,14 @@ type modelState struct {
 	Blocked        bool                          `json:"blocked,omitempty"`
 	BlockedAliases []string                      `json:"blocked_aliases,omitempty"`
 	External       map[string]pricing.ModelPrice `json:"external,omitempty"`
+	// An empty map is persisted so old review runs are migrated only once.
+	// Maker quotes never replace the separately approved billing prices.
+	MakerQuotes map[string]makerQuote `json:"maker_quotes"`
+}
+type makerQuote struct {
+	Price      pricing.ModelPrice `json:"price"`
+	SourceHash string             `json:"source_hash"`
+	QuotedAt   int64              `json:"quoted_at"`
 }
 type state struct {
 	Revision int64

@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import type { QuotaView, QuotaWindow } from '../api/types'
 import { useI18n, formatNumber } from '../i18n'
 import { formatRelative, formatTime, formatUntil } from '../stores/ui'
+import { useQuotaCostBasis } from '../stores/quota-cost'
 import Badge from './Badge.vue'
 import QuotaCostSummary from './QuotaCostSummary.vue'
 import { Infinity as InfinityIcon, Link2, RotateCcw } from 'lucide-vue-next'
@@ -23,6 +24,7 @@ const props = defineProps<{
 const emit = defineEmits<{ refresh: []; consume: [creditId: string]; linkCodex: [] }>()
 
 const { t } = useI18n()
+const { basis: costBasis, setBasis: setCostBasis } = useQuotaCostBasis()
 
 // hasCodex defaults to true so existing callers keep the previous behaviour.
 const hasCodex = computed(() => props.codexLinked !== false)
@@ -126,6 +128,11 @@ function confirmConsume() {
 		</p>
 
 		<!-- Windows -->
+		<div class="quota-cost-controls" role="group" :aria-label="t('quota.costBasis')">
+			<span>{{ t('quota.costBasis') }}</span>
+			<button type="button" class="quota-cost-choice" :aria-pressed="costBasis === 'api'" @click="setCostBasis('api')">{{ t('quota.apiBasis') }}</button>
+			<button type="button" class="quota-cost-choice" :aria-pressed="costBasis === 'base'" @click="setCostBasis('base')">{{ t('quota.baseBasis') }}</button>
+		</div>
 		<div class="inset-panel space-y-1.5">
 			<QuotaCostSummary :usage="quota?.cost" />
 		</div>
@@ -225,6 +232,11 @@ function confirmConsume() {
 </template>
 
 <style scoped>
+.quota-cost-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 11px; color: var(--color-ink-muted); }
+.quota-cost-controls > span { margin-right: 4px; }
+.quota-cost-choice { min-height: 28px; padding: 3px 9px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: inherit; cursor: pointer; }
+.quota-cost-choice[aria-pressed="true"] { background: var(--color-surface-3); border-color: var(--color-line); color: var(--color-info); }
+.quota-cost-choice:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 .quota-progress { display: block; appearance: none; border: 0; border-radius: 999px; overflow: hidden; background: var(--color-line); accent-color: var(--quota-progress-color); }
 .quota-progress::-webkit-progress-bar { background: var(--color-line); border-radius: inherit; }
 .quota-progress::-webkit-progress-value { background: var(--quota-progress-color); border-radius: inherit; }

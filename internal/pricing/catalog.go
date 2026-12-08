@@ -9,17 +9,28 @@ type tokenRates [3]int64
 
 // 来源 :136-221（ModelPricing / PricingTier）。未配置的档位保持零值，不能继承 standard。
 type modelPricing struct {
-	standard, flex, fast             tokenRates
-	longStandard, longFlex, longFast tokenRates
-	cacheWritePercent                int64
-	unpricedLongContext              bool
-	contextComparison                string
+	standard, flex, fast, ultrafast                 tokenRates
+	longStandard, longFlex, longFast, longUltrafast tokenRates
+	cacheWritePercent                               int64
+	unpricedLongContext                             bool
+	contextComparison                               string
 }
 
 // 来源 :16（LONG_CONTEXT_THRESHOLD）；input >= 阈值才切换整次请求的价格。
 const longContextThreshold int64 = 272_000
 
 var pricingRules = map[string]modelPricing{
+	// API list prices used by Magpie's bundled catalog. Context bands apply
+	// strictly above 272K input tokens. GPT-6.2 Ultrafast's dated promotion
+	// is applied by LookupAt, without changing the published regular rates.
+	"gpt-6.2-astra": {
+		standard: tokenRates{80_000, 400_000, 4_000}, fast: tokenRates{160_000, 800_000, 8_000}, ultrafast: tokenRates{480_000, 2_400_000, 24_000},
+		longStandard: tokenRates{160_000, 600_000, 8_000}, longFast: tokenRates{320_000, 1_200_000, 16_000}, longUltrafast: tokenRates{960_000, 3_600_000, 48_000}, cacheWritePercent: 125, contextComparison: "gt",
+	},
+	"gpt-6.2-sol": {
+		standard: tokenRates{20_000, 100_000, 1_000}, fast: tokenRates{40_000, 200_000, 2_000}, ultrafast: tokenRates{120_000, 600_000, 6_000},
+		longStandard: tokenRates{40_000, 150_000, 2_000}, longFast: tokenRates{80_000, 300_000, 4_000}, longUltrafast: tokenRates{240_000, 900_000, 12_000}, cacheWritePercent: 125, contextComparison: "gt",
+	},
 	// 官方核对：30 分钟缓存写入；Terra 独立使用 input > 272000 边界。
 	"gpt-6.1-terra": {
 		standard: tokenRates{10_000, 50_000, 500}, flex: tokenRates{5_000, 25_000, 250}, fast: tokenRates{20_000, 100_000, 1_000},
@@ -27,13 +38,14 @@ var pricingRules = map[string]modelPricing{
 	},
 	// 来源 :237-246。
 	"gpt-6-astra": {
-		standard: tokenRates{100_000, 500_000, 10_000}, flex: tokenRates{50_000, 250_000, 5_000}, fast: tokenRates{200_000, 1_000_000, 20_000},
-		longStandard: tokenRates{200_000, 750_000, 20_000}, longFlex: tokenRates{100_000, 375_000, 10_000}, longFast: tokenRates{400_000, 1_500_000, 40_000}, cacheWritePercent: 125,
+		standard: tokenRates{100_000, 500_000, 10_000}, flex: tokenRates{50_000, 250_000, 5_000}, fast: tokenRates{200_000, 1_000_000, 20_000}, ultrafast: tokenRates{600_000, 3_000_000, 60_000},
+		longStandard: tokenRates{200_000, 750_000, 20_000}, longFlex: tokenRates{100_000, 375_000, 10_000}, longFast: tokenRates{400_000, 1_500_000, 40_000}, longUltrafast: tokenRates{1_200_000, 4_500_000, 120_000}, cacheWritePercent: 125, contextComparison: "gt",
 	},
-	// 基础价格来源 :247-256；GPT-6.1 Sol 不启用长上下文加价。
+	// API-equivalent cost includes the long-context surcharge. The separate
+	// Codex subscription allowance has its own speed multipliers (tiers.go).
 	"gpt-6.1-sol": {
-		standard: tokenRates{20_000, 100_000, 1_000}, flex: tokenRates{10_000, 50_000, 500}, fast: tokenRates{40_000, 200_000, 2_000},
-		cacheWritePercent: 125,
+		standard: tokenRates{20_000, 100_000, 1_000}, flex: tokenRates{10_000, 50_000, 500}, fast: tokenRates{40_000, 200_000, 2_000}, ultrafast: tokenRates{120_000, 600_000, 6_000},
+		longStandard: tokenRates{40_000, 150_000, 2_000}, longFlex: tokenRates{20_000, 75_000, 1_000}, longFast: tokenRates{80_000, 300_000, 4_000}, longUltrafast: tokenRates{240_000, 900_000, 12_000}, cacheWritePercent: 125, contextComparison: "gt",
 	},
 	// 来源 :258-267。
 	"gpt-6-sol": {
@@ -136,7 +148,7 @@ var pricingRules = map[string]modelPricing{
 }
 
 // 来源 _research/codex-proxy-rs/backend/crates/providers/openai/src/transport/usage.rs:975-1011。
-// 只承认逐项列出的别名/快照，不匹配任意后缀或未来日期。
+// Explicit aliases take precedence over the known-model date fallback.
 var modelAliases = map[string]string{
 	"gpt-3.5-turbo-0125":       "gpt-3.5-turbo",
 	"gpt-4-0613":               "gpt-4",

@@ -1,5 +1,5 @@
 export const pricingEn = {
- 'pricing.previous': 'Previous page', 'pricing.next': 'Next page', 'pricing.costUnknown': 'Unknown cost', 'pricing.costPartial': 'Partial estimate', 'pricing.repricedSummary': '{count} recalculated · {amount}', 'pricing.repricedHint': 'Estimated using supplemental prices; API key budgets were not charged retroactively.',
+ 'pricing.previous': 'Previous page', 'pricing.next': 'Next page', 'pricing.costUnknown': 'Unknown cost', 'pricing.repricedSummary': '{count} recalculated · {amount}', 'pricing.repricedHint': 'Estimated using supplemental prices; API key budgets were not charged retroactively.',
  'pricing.title': 'Model pricing', 'pricing.subtitle': 'Versioned USD prices per million tokens. Manual prices are locked against external sync.',
  'pricing.catalog': 'Price catalog', 'pricing.sources': 'External sources', 'pricing.history': 'Change history', 'pricing.new': 'Add model',
  'pricing.search': 'Search model, alias or source', 'pricing.all': 'All', 'pricing.status': 'Status', 'pricing.source': 'Source', 'pricing.onlyUnpriced': 'Only unpriced',
@@ -10,7 +10,7 @@ export const pricingEn = {
  'pricing.block': 'Block pricing', 'pricing.blockHint': 'Explicitly mark this model as unpriced? This prevents fallback and external overwrite.',
  'pricing.follow': 'Follow source', 'pricing.followHint': 'Following removes the manual override. Future automatic updates can apply only from this selected source.',
  'pricing.export': 'Export JSON', 'pricing.import': 'Import JSON preview', 'pricing.refresh': 'Refresh', 'pricing.revision': 'Catalog revision', 'pricing.empty': 'No matching models.',
- 'pricing.standard': 'Standard', 'pricing.flex': 'Flex', 'pricing.fast': 'Fast', 'pricing.long_standard': 'Long context · Standard', 'pricing.long_flex': 'Long context · Flex', 'pricing.long_fast': 'Long context · Fast',
+ 'pricing.standard': 'Standard', 'pricing.flex': 'Flex', 'pricing.fast': 'Fast', 'pricing.ultrafast': 'Ultrafast', 'pricing.long_standard': 'Long context · Standard', 'pricing.long_flex': 'Long context · Flex', 'pricing.long_fast': 'Long context · Fast', 'pricing.long_ultrafast': 'Long context · Ultrafast',
  'pricing.input': 'Input', 'pricing.cached_input': 'Cached input', 'pricing.cache_write': 'Cache write', 'pricing.output': 'Output',
  'pricing.rateHint': 'USD / 1M tokens. Empty = unknown; 0 = free. Decimal strings are saved without rounding.', 'pricing.enableTier': 'Price this tier',
  'pricing.context': 'Long context', 'pricing.contextMode': 'Long-context rule', 'pricing.same': 'Use regular rates', 'pricing.custom': 'Custom rates', 'pricing.contextUnpriced': 'Unpriced long context',
@@ -35,7 +35,7 @@ export const pricingEn = {
 } as const
 
 export const pricingZh: Record<keyof typeof pricingEn, string> = {
- 'pricing.previous': '上一页', 'pricing.next': '下一页', 'pricing.costUnknown': '费用未知', 'pricing.costPartial': '部分估算', 'pricing.repricedSummary': '{count} 条补算 · {amount}', 'pricing.repricedHint': '按补充价格估算，未追扣 API Key 预算。',
+ 'pricing.previous': '上一页', 'pricing.next': '下一页', 'pricing.costUnknown': '费用未知', 'pricing.repricedSummary': '{count} 条补算 · {amount}', 'pricing.repricedHint': '按补充价格估算，未追扣 API Key 预算。',
  'pricing.title': '模型价格', 'pricing.subtitle': '按版本管理 USD / 百万 Token 价格。手动价格锁定，不会被外部同步覆盖。',
  'pricing.catalog': '价格目录', 'pricing.sources': '外部来源', 'pricing.history': '变更记录', 'pricing.new': '新增模型',
  'pricing.search': '搜索模型、别名或来源', 'pricing.all': '全部', 'pricing.status': '状态', 'pricing.source': '来源', 'pricing.onlyUnpriced': '仅未定价',
@@ -46,7 +46,7 @@ export const pricingZh: Record<keyof typeof pricingEn, string> = {
  'pricing.block': '阻止计价', 'pricing.blockHint': '明确将此模型标记为不计价？这会阻止回退和外部覆盖。',
  'pricing.follow': '跟随来源', 'pricing.followHint': '跟随将移除手动覆盖。后续自动更新仅可来自当前指定来源。',
  'pricing.export': '导出 JSON', 'pricing.import': '导入 JSON 预览', 'pricing.refresh': '刷新', 'pricing.revision': '目录版本', 'pricing.empty': '没有匹配的模型。',
- 'pricing.standard': '标准', 'pricing.flex': 'Flex', 'pricing.fast': 'Fast', 'pricing.long_standard': '长上下文 · 标准', 'pricing.long_flex': '长上下文 · Flex', 'pricing.long_fast': '长上下文 · Fast',
+ 'pricing.standard': '标准', 'pricing.flex': 'Flex', 'pricing.fast': 'Fast', 'pricing.ultrafast': 'Ultrafast', 'pricing.long_standard': '长上下文 · 标准', 'pricing.long_flex': '长上下文 · Flex', 'pricing.long_fast': '长上下文 · Fast', 'pricing.long_ultrafast': '长上下文 · Ultrafast',
  'pricing.input': '输入', 'pricing.cached_input': '缓存读取', 'pricing.cache_write': '缓存写入', 'pricing.output': '输出',
  'pricing.rateHint': 'USD / 百万 Token。留空表示未知，0 表示免费；以十进制字符串原样保存，不四舍五入。', 'pricing.enableTier': '为此档位定价',
  'pricing.context': '长上下文', 'pricing.contextMode': '长上下文规则', 'pricing.same': '沿用普通费率', 'pricing.custom': '自定义费率', 'pricing.contextUnpriced': '长上下文未定价',

@@ -42,6 +42,8 @@ jobs:
       - run: npm run typecheck
       - run: npm run check:i18n
       - run: npm run check:capture
+      - run: npm run check:quota
+      - run: npm run check:billing
       - run: npm run check:rules
       - run: npm run check:sonar-regressions
       - run: npm run build

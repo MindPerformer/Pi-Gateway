@@ -255,6 +255,23 @@ func beginWSDrainSend(ctx context.Context) error {
 	return nil
 }
 
+// A definitive request-validation rejection ends the dispatched attempt without
+// a generation to drain. A replacement's dial/pool wait must remain cancellable;
+// its WS write or HTTP headers will mark dispatch again. Never reset a caller's
+// cancellation reason or extend an already-started drain deadline.
+func finishRejectedDrainAttempt(ctx context.Context) {
+	d := drainFromContext(ctx)
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.started = false
+	if d.reason != nil || d.caller.Err() != nil {
+		d.cancel()
+	}
+}
+
 // HTTP dialing and connection-pool waits are not a dispatched generation. The
 // trace is fired only after headers (or the complete request) were written.
 func httpCancelDrainContext(ctx context.Context) context.Context {

@@ -72,14 +72,14 @@ func buildWSFrame(body []byte) ([]byte, error) {
 	return frame.MarshalJSON()
 }
 
-// streamWS makes one attempt. After any response.create write, even a first-frame
-// rejection cannot trigger a transparent retry: execution may already have begun.
+// streamWS keeps one pool lease while recovering an explicitly rejected automatic
+// delta with the original complete request. Ambiguous failures are not replayed.
 func (c *Client) streamWS(ctx context.Context, req *Request, onEvent func(*Event) error, usePool bool) (*StreamResult, error) {
 	control, _ := ctx.Value(responseControlKey{}).(*ResponseControl)
 	if control != nil {
 		defer func() { control.clear(); control.flush(req.Sink) }()
 	}
-	frame, err := buildWSFrame(req.Body)
+	fullFrame, err := buildWSFrame(req.Body)
 	if err != nil {
 		return nil, err
 	}
@@ -107,20 +107,40 @@ func (c *Client) streamWS(ctx context.Context, req *Request, onEvent func(*Event
 		return result, err
 	}
 
-	// On a reused socket with cached conversation state, send only the new input
-	// items (previous_response_id + delta input), exactly as Pi does for
-	// websocket-cached. When the cached state cannot be continued, Pi clears it and
-	// sends the full body over the same socket, so we do the same.
-	conn.socket.SetReadLimit(maxWSFrameBytes)
-
+	frame, automaticDelta := fullFrame, false
 	if usePool && !explicit && reused && conn.continuation != nil {
-		frame = c.continuedWSFrame(req, conn, key, frame)
+		frame, automaticDelta = c.continuedWSFrame(req, conn, key, frame)
 	}
 
-	keep := true
+	exchange := wsExchange{client: c, request: req, onEvent: onEvent, connection: conn, key: key,
+		usePool: usePool, explicit: explicit, automaticDelta: automaticDelta, result: result, control: control, keep: true}
+	defer func() { c.releaseWSConnection(ctx, key, exchange.connection, exchange.keep) }()
+	result, err = exchange.run(ctx, frame)
+	var rejected *wsContinuationRejection
+	if !errors.As(err, &rejected) {
+		return result, err
+	}
+	if err := cancelDrainSendError(ctx); err != nil {
+		return result, err
+	}
+	exchange.observeFullFallback(rejected)
+	if err := exchange.reconnect(ctx); err != nil {
+		return exchange.result, err
+	}
+	// The original body still contains every history item. Disabling delta for
+	// this one recovery also bounds the operation to at most two creates.
+	exchange.automaticDelta = false
+	return exchange.run(ctx, fullFrame)
+}
+
+// run owns the watcher for one socket, while streamWS retains the pool lease.
+// Join this watcher before a rejected continuation can replace its connection.
+func (x *wsExchange) run(ctx context.Context, frame []byte) (*StreamResult, error) {
+	conn := x.connection
+	conn.socket.SetReadLimit(maxWSFrameBytes)
 	watchDone := make(chan struct{})
 	watchExited := make(chan struct{})
-	ageTimer := time.NewTimer(time.Until(conn.createdAt.Add(c.pool.maxAge)))
+	ageTimer := time.NewTimer(time.Until(conn.createdAt.Add(x.client.pool.maxAge)))
 	defer ageTimer.Stop()
 	go func() {
 		defer close(watchExited)
@@ -135,29 +155,25 @@ func (c *Client) streamWS(ctx context.Context, req *Request, onEvent func(*Event
 		}
 	}()
 	defer func() {
-		if control != nil {
-			control.clear()
+		if x.control != nil {
+			x.control.clear()
 		}
 		if cancelDrainAbandoned(ctx) {
-			keep = false
+			x.keep = false
 			conn.markDead()
 		}
 		close(watchDone)
 		<-watchExited // Never let a previous request's watcher close a reused socket.
-		c.releaseWSConnection(ctx, key, conn, keep)
 	}()
 
 	// Record the actual response.create body, including any safe cached delta.
-	c.observeWSRequest(req, frame)
+	x.client.observeWSRequest(x.request, frame)
 
 	if err := writeWSRequest(ctx, conn, frame); err != nil {
-		return result, err
+		return x.result, err
 	}
 
-	exchange := wsExchange{client: c, request: req, onEvent: onEvent, connection: conn, key: key, usePool: usePool, explicit: explicit, result: result, control: control, keep: true}
-	result, err = exchange.readLoop(ctx)
-	keep = exchange.keep
-	return result, err
+	return x.readLoop(ctx)
 }
 
 // dialWS opens a WebSocket connection with the Pi handshake headers, honouring the
@@ -234,6 +250,7 @@ type wsExchange struct {
 	connection                       *wsConn
 	key                              string
 	usePool, explicit, keep, emitted bool
+	automaticDelta                   bool
 	result                           *StreamResult
 	control                          *ResponseControl
 }
@@ -266,28 +283,41 @@ func (x *wsExchange) readLoop(ctx context.Context) (*StreamResult, error) {
 		}
 		eventType, _ := decoded["type"].(string)
 		event := &Event{Type: eventType, Raw: payload, Data: decoded, At: time.Now()}
-		failure := FailureFromEvent(event)
-		deliveryEvent := failureEventForDelivery(event, failure)
-
-		responseID := ExtractResponseID(decoded)
-		x.observeEvent(ctx, event, failure, responseID, messageType)
-		ready := x.readyToCommit(ctx, event, failure, responseID)
-		var record *session.Record
-		if ready {
-			record = x.client.completedRecord(x.request, x.connection, x.key, responseID)
-			// Bound the shared write before terminal delivery. A late shared record
-			// alone can never pass the live socket's post-callback ready check.
-			x.client.commitShared(cancelDrainDeliveryContext(ctx), record)
-		}
-		if err := x.deliverEvent(ctx, deliveryEvent, failure); err != nil {
+		done, err := x.processEvent(ctx, event, messageType)
+		if done || err != nil {
 			return x.result, err
 		}
-		x.emitted = true
-		if IsTerminal(eventType) {
-			x.finishTerminal(ctx, ready, responseID, decoded, record)
-			return x.result, nil
-		}
 	}
+}
+
+func (x *wsExchange) processEvent(ctx context.Context, event *Event, messageType int) (bool, error) {
+	// Client protocol restoration may replace event.Data in the callback. Keep
+	// the original upstream object for the next turn's continuation baseline.
+	decoded := event.Data
+	failure := FailureFromEvent(event)
+	if x.canRecoverContinuation(ctx, event, failure) {
+		return false, x.rejectContinuation(ctx, event, failure)
+	}
+	deliveryEvent := failureEventForDelivery(event, failure)
+	responseID := ExtractResponseID(decoded)
+	x.observeEvent(ctx, event, failure, responseID, messageType)
+	ready := x.readyToCommit(ctx, event, failure, responseID)
+	var record *session.Record
+	if ready {
+		record = x.client.completedRecord(x.request, x.connection, x.key, responseID)
+		// Bound the shared write before terminal delivery. A late shared record
+		// alone can never pass the live socket's post-callback ready check.
+		x.client.commitShared(cancelDrainDeliveryContext(ctx), record)
+	}
+	if err := x.deliverEvent(ctx, deliveryEvent, failure); err != nil {
+		return false, err
+	}
+	x.emitted = true
+	done := IsTerminal(event.Type)
+	if done {
+		x.finishTerminal(ctx, ready, responseID, decoded, record)
+	}
+	return done, nil
 }
 
 func (x *wsExchange) readError(ctx context.Context, err error, idle time.Duration) error {
@@ -418,7 +448,7 @@ func (c *Client) acquireWSConnection(ctx context.Context, req *Request, key stri
 	return conn, reused, result, nil
 }
 
-func (c *Client) continuedWSFrame(req *Request, conn *wsConn, key string, frame []byte) []byte {
+func (c *Client) continuedWSFrame(req *Request, conn *wsConn, key string, frame []byte) ([]byte, bool) {
 	continued := false
 	if deltaBody, ok := buildDeltaBody(req.Body, conn.continuation, req.CodexBridge); ok {
 		if deltaFrame, err := buildWSFrame(deltaBody); err == nil {
@@ -430,7 +460,7 @@ func (c *Client) continuedWSFrame(req *Request, conn *wsConn, key string, frame 
 		c.pool.setBaseline(key, conn, nil, 0, nil)
 	}
 
-	return frame
+	return frame, continued
 }
 
 func (x *wsExchange) deliverEvent(ctx context.Context, deliveryEvent *Event, failure error) error {

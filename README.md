@@ -311,6 +311,28 @@ SIWC WebSocket 使用 `wss://api.openai.com/v1/responses`，一条连接串行�
 `previous_response_id` 不会跨传输重放。抓包与用量记录显示最终实际传输并保留回退线索。
 账号页面明确选择 WebSocket 的协议测试不会回退，避免 HTTP 成功被误判为 WebSocket 可用。
 
+### WebSocket 续接
+
+`101 Switching Protocols` 表示 WebSocket 握手成功，抓包和使用记录将其显示为成功色；
+具体生成是否成功、失败或被取消，仍由旁边的请求结果表示。
+
+响应的 `id` 是本轮响应标识，下一轮可以把它作为 `previous_response_id`。
+响应中的 `previous_response_id: null` 表示本轮没有指定父响应，并不表示 `id` 不可用。
+应查看下一轮实际上游 `response.create` 是否携带父 ID，以及 `input` 是否只包含新增内容，
+而不是仅凭返回字段判断连接或上下文有没有复用。
+
+账号 WS、`websocket-cached` 和 `auto` 会尝试自动续接：同一有效上游连接上，客户端即使省略
+`previous_response_id` 或传 `null`，只要完整历史匹配上一轮 input 和 output，网关就补入
+上一轮真实 `id`，并只发送新增 input。比较时兼容客户端省略生成项的 `id`、`status`、
+附加注解和空字段，以及逐轮变化的 `client_metadata`、`stream_options`；实际新 input
+保持不变。工具调用 ID、参数、正文、有效的加密推理内容以及引用项仍必须匹配。
+
+HTTP 客户端需要稳定的 `prompt_cache_key` 或会话头，才能跨请求找到同一连接；
+会话头优先级为 `session-id`、`session_id`、`x-session-id`，最后才用 `x-client-request-id`。
+下游 WebSocket 在同一连接内也可使用网关内部会话标识。独立 `websocket` 模式每次创建新连接，
+不会自动补入上一轮 ID。连接失效、历史改写、模型/指令/工具变更，或终态缺少完整 output 时，
+完整输入请求保持全量发送；不会猜测旧父响应或重复拼接历史。
+
 Codex 的 `response.interrupt` 控制帧会即时发送到活动响应占用的原上游 WebSocket，
 要求 `response_id` 匹配且 `mode` 为 `discard_partial_items`；重复中断只发送一次。
 上游确认 `response.incomplete` 且原因为 `interrupted` 后可继续使用原连接续接。

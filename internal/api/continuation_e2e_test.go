@@ -132,6 +132,7 @@ func gatewayUser(text string) map[string]any {
 
 func gatewayExchange(t *testing.T, conn *websocket.Conn, body map[string]any) map[string]any {
 	t.Helper()
+	t.Helper()
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	{
 		err := conn.WriteJSON(body)
@@ -147,11 +148,8 @@ func gatewayTerminal(t *testing.T, conn *websocket.Conn) map[string]any {
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	for {
 		var event map[string]any
-		{
-			err := conn.ReadJSON(&event)
-			reportTestFailure(t, err != nil, func() {
-				t.Fatalf("receive gateway turn: %v", err)
-			})
+		if err := conn.ReadJSON(&event); err != nil {
+			t.Fatalf("receive gateway turn: %v", err)
 		}
 		switch event["type"] {
 		case "response.completed", "response.done", "response.failed", "response.incomplete", "error":
@@ -223,7 +221,7 @@ func gatewayAwait(t *testing.T, check func() bool, description string) {
 	}
 }
 
-func gatewayHTTP(t *testing.T, h *testHarness, body map[string]any) (int, []byte) {
+func gatewayHTTP(t *testing.T, h *testHarness, body map[string]any, headers ...http.Header) (int, []byte) {
 	t.Helper()
 	raw, err := json.Marshal(body)
 	reportTestFailure(t, err != nil, func() {
@@ -235,6 +233,11 @@ func gatewayHTTP(t *testing.T, h *testHarness, body map[string]any) (int, []byte
 	})
 	req.Header.Set("Authorization", "Bearer "+h.key)
 	req.Header.Set("Content-Type", "application/json")
+	for _, header := range headers {
+		for name, values := range header {
+			req.Header[name] = append([]string(nil), values...)
+		}
+	}
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
 	reportTestFailure(t, err != nil, func() {
@@ -587,6 +590,11 @@ func TestGatewayContinuationBusyReconnectRevalidatesParent(t *testing.T) {
 		return true
 	}
 	h := newGatewayContinuationHarness(t, b, nil)
+	// Compile the cold rule fixture before the five-second protocol deadlines.
+	// This case measures queued-parent revalidation, not first-time rule setup.
+	if _, _, err := h.dataPlane.ruleService.Load(t.Context()); err != nil {
+		t.Fatalf("initialize continuation rules: %v", err)
+	}
 	// Always release the fake upstream before harness cleanup, including failure.
 	defer func() {
 		select {

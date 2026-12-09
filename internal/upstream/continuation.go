@@ -12,8 +12,8 @@ import (
 // session connection send only the new input items, as
 // `{...body, previous_response_id: <last>, input: <delta>}`.
 type wsContinuation struct {
-	// bodyExceptInput is the previous body minus input/previous_response_id, used to
-	// prove the new turn is a continuation of the cached one.
+	// bodyExceptInput is the previous turn's inference options, used to prove
+	// the new turn is a continuation of the cached one.
 	bodyExceptInput []byte
 	lastInput       []any
 	// lastResponseItems are the assistant items the previous response produced.
@@ -45,8 +45,9 @@ func (c *wsContinuation) size() int64 {
 	return int64(len(c.bodyExceptInput) + len(input) + len(output) + len(c.lastResponseID))
 }
 
-// bodyExceptInput serialises body without the input and previous_response_id keys,
-// in a stable order, so two turns can be compared structurally.
+// bodyExceptInput compares inference options in a stable order. Per-turn client
+// metadata and HTTP-only stream options do not change the conversation. They
+// stay in the actual request; only this comparison view omits them.
 func bodyExceptInput(body []byte) ([]byte, []any, bool) {
 	var decoded map[string]any
 	if err := json.Unmarshal(body, &decoded); err != nil {
@@ -55,6 +56,8 @@ func bodyExceptInput(body []byte) ([]byte, []any, bool) {
 	input, _ := decoded["input"].([]any)
 	delete(decoded, "input")
 	delete(decoded, "previous_response_id")
+	delete(decoded, "client_metadata")
+	delete(decoded, "stream_options")
 	raw, err := piwire.MarshalWithPreferredOrder(decoded)
 	if err != nil {
 		return nil, nil, false
@@ -87,11 +90,72 @@ func inputDelta(input []any, cont *wsContinuation) []any {
 			current = codexbridge.Canonical(current, cont.codexBridge)
 			previous = codexbridge.Canonical(previous, cont.codexBridge)
 		}
-		if !jsonEqual(current, previous) {
+		if !jsonEqual(current, previous) && !jsonEqual(comparableResponseItem(current), comparableResponseItem(previous)) {
 			return nil
 		}
 	}
 	return input[len(baseline):]
+}
+
+// comparableResponseItem handles clients that rebuild generated items without
+// the server's IDs, status and optional response metadata. This projection is
+// only for matching: the cached output and outgoing delta remain untouched.
+// Reference IDs and unknown item types retain their complete original meaning.
+func comparableResponseItem(value any) any {
+	item, ok := value.(map[string]any)
+	if !ok {
+		return value
+	}
+	switch item["type"] {
+	case "message", "reasoning", "function_call", "custom_tool_call":
+		view := responseMetadataObject(item)
+		delete(view, "id")
+		delete(view, "status")
+		return view
+	default:
+		return value
+	}
+}
+
+func responseMetadataView(value any) any {
+	switch item := value.(type) {
+	case map[string]any:
+		return responseMetadataObject(item)
+	case []any:
+		out := make([]any, len(item))
+		for i, field := range item {
+			out[i] = responseMetadataView(field)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+func responseMetadataObject(item map[string]any) map[string]any {
+	out := make(map[string]any, len(item))
+	for name, field := range item {
+		switch name {
+		case "arguments", "input", "output":
+			// Tool payloads are opaque. A user field called annotations, a
+			// null value or an empty list inside them is still real input.
+			out[name] = field
+			continue
+		}
+		if omittedResponseMetadata(name, field) {
+			continue
+		}
+		out[name] = responseMetadataView(field)
+	}
+	return out
+}
+
+func omittedResponseMetadata(name string, field any) bool {
+	if name == "annotations" || name == "logprobs" || field == nil {
+		return true
+	}
+	list, ok := field.([]any)
+	return ok && len(list) == 0
 }
 
 func jsonEqual(a, b any) bool {
@@ -146,6 +210,7 @@ func buildDeltaBody(body []byte, cont *wsContinuation, profiles ...codexbridge.P
 
 // responseItemsFromTerminal extracts the assistant items a completed response
 // produced, excluding tool-output items (matching Pi's continuation state).
+// nil means the output is unknown; a non-nil empty slice confirms empty output.
 func responseItemsFromTerminal(event map[string]any) []any {
 	response, ok := event["response"].(map[string]any)
 	if !ok {

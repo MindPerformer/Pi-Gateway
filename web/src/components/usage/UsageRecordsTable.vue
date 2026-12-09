@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { ArrowRight, Eye, FileText, Info } from 'lucide-vue-next'
 import type { UsageRecord } from '../../api/types'
 import { formatDateTime, useI18n } from '../../i18n'
+import { isSuccessfulHttpStatus } from '../../utils/httpStatus'
 import UsageTokenCell from './UsageTokenCell.vue'
 import UsageLatencyCell from './UsageLatencyCell.vue'
 import UsageCostCell from './UsageCostCell.vue'
@@ -16,7 +17,7 @@ const labels = computed(() => locale.value === 'zh-CN'
 	: { tokens: 'TOKEN', cost: 'Cost', latency: 'Latency / TPS', time: 'Time', status: 'Status', actions: 'Actions', compaction: 'Compaction request' })
 function statusTone(code: number) {
 	if (!code) { return 'neutral' }
-	if (code >= 200 && code < 300) { return 'success' }
+	if (isSuccessfulHttpStatus(code)) { return 'success' }
 	if (code >= 300 && code < 400) { return 'warn' }
 	return 'danger'
 }
@@ -43,7 +44,7 @@ function transport(value: string) { return value ? ({ websocket: 'WS', ws: 'WS',
 					<td class="td"><code class="identity-text account-text" :title="row.account_name">{{ row.account_name || '—' }}</code></td>
 					<td class="td"><div class="model-cell"><code class="identity-text model-text" :title="row.model">{{ row.model || '—' }}</code><UsageRequestBadges :record="row" /><span v-if="row.request_kind === 'compaction'" class="compaction-badge">{{ labels.compaction }}</span><button type="button" class="request-id" :title="`${t('usage.col.requestId')}: ${row.request_id}`" @click="emit('detail', row)">{{ row.request_id || '—' }}</button></div></td>
 					<td class="td"><div class="transport-cell"><span class="transport-badge">{{ transport(row.client_transport) }}</span><ArrowRight :size="12" aria-hidden="true" /><span class="transport-badge">{{ transport(row.upstream_transport) }}</span></div></td>
-					<td class="td"><div class="status-cell"><span class="status-code" :class="`status-${statusTone(row.status_code)}`">{{ row.status_code || '—' }}</span><span class="outcome-label" :class="`outcome-${row.outcome}`">{{ t(`usage.outcome.${row.outcome}`) }}</span><span v-if="row.error_code" class="error-code" :title="row.error_code">{{ row.error_code }}</span></div></td>
+					<td class="td"><div class="status-cell"><span class="status-code" :class="`status-${statusTone(row.status_code)}`" :title="row.status_code === 101 ? t('common.httpUpgradeSucceeded') : undefined">{{ row.status_code || '—' }}<span v-if="row.status_code === 101" class="sr-only"> — {{ t('common.httpUpgradeSucceeded') }}</span></span><span class="outcome-label" :class="`outcome-${row.outcome}`">{{ t(`usage.outcome.${row.outcome}`) }}</span><span v-if="row.error_code" class="error-code" :title="row.error_code">{{ row.error_code }}</span></div></td>
 					<td class="td numeric"><div class="metrics-with-detail"><UsageTokenCell :record="row" /><button type="button" class="cell-info" :aria-label="`${t('common.viewDetails')}: ${t('stats.totalTokens')}`" @click="emit('detail', row)"><Info :size="13" /></button></div></td>
 					<td class="td numeric"><UsageCostCell :record="row" /></td>
 					<td class="td numeric"><UsageLatencyCell :first-token="row.first_token_ms" :latency="row.latency_ms" :throughput="row.output_tps ?? null" /></td>

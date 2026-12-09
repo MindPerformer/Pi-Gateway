@@ -631,6 +631,7 @@ const en = {
     'common.authenticationRequired': 'Authentication required.',
     'common.authenticationFailed': 'Authentication failed: invalid username or password.',
     'common.language': 'Language',
+    'common.httpUpgradeSucceeded': 'Protocol upgrade succeeded',
 }
 
 type Catalogue = Record<keyof typeof en, string>
@@ -1239,6 +1240,7 @@ const zh: Catalogue = {
     'common.authenticationRequired': '需要身份验证。',
     'common.authenticationFailed': '身份验证失败：用户名或密码错误。',
     'common.language': '语言',
+    'common.httpUpgradeSucceeded': '协议升级成功',
 }
 
 const catalogues: Record<Locale, Catalogue> = {

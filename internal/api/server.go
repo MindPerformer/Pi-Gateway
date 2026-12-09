@@ -176,7 +176,9 @@ func (s *Server) prepare(ctx context.Context, r *http.Request, rawBody []byte, c
 		return nil, compactErr
 	}
 	rt := s.settings.Get()
-	headerHints := []string{r.Header.Get("x-client-request-id"), r.Header.Get("session-id"), r.Header.Get("session_id"), r.Header.Get("x-session-id")}
+	// A per-request trace ID must not replace an explicit stable session hint,
+	// otherwise HTTP callers create a new upstream WebSocket on every turn.
+	headerHints := []string{r.Header.Get("session-id"), r.Header.Get("session_id"), r.Header.Get("x-session-id"), r.Header.Get("x-client-request-id")}
 	sessionID := piwire.DeriveSessionID(clientBody, headerHints, func() string { return internalSessionID(ctx) })
 	promptCacheKey := piwire.DeriveSessionID(clientBody, headerHints, nil)
 	normalizeBody, expandErr := s.expandClientCompaction(rawBody, clientBody, key.ID)

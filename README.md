@@ -126,6 +126,10 @@ Codex 在普通 Responses 请求末尾发送 `compaction_trigger` 时，网关�
 展示重算不重复扣费。首次启动自动配置 models.dev 价格源，此后按源设置定时同步，
 离线时使用已保存价目和内置价格；手动修改的价格仍用于用户自己的使用统计。
 
+账号累计费用和周期计算复用有界内存缓存，本机结算、改价及额度或凭据变化会使结果失效，
+跨实例写入通过最长 5 秒的有效期更新。账号列表不会为保存估算等待 PostgreSQL 账号写锁；
+缓存策略、性能基准与慢请求日志见 [账号费用缓存与列表响应](docs/account-cost-performance.md)。
+
 服务档位优先使用上游确认值，缺少确认值时采用实际发出的档位。仅 ChatGPT Codex
 上游通用的 `default` 回复按未确认处理；OpenAI API 明确返回 `default` 时仍使用标准价。
 GPT-6.1 Sol 超过 272K 输入 Token 的 API 长上下文价格、GPT-6.2 Sol/Astra、

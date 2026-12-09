@@ -131,6 +131,7 @@ jobs:
           assert results.is_file(), 'Go test results are missing; inspect the preceding test/build step'
           events = [json.loads(line) for line in results.read_text().splitlines()]
           required = {'TestPostgresStoreIntegration', 'TestRedisIntegration', 'TestBackendMatrixIntegration', 'TestRulesPostgresPublicationAndUpgrade', 'TestAccountManagementPostgresIntegration'}
+          required.add('TestAccountsListPostgresDoesNotWaitForAccountWriter')
           required.update(f'TestBackendMatrixIntegration/{variant}' for variant in ('sqlite-memory', 'sqlite-redis', 'postgres-memory', 'postgres-redis'))
           for test in sorted(required):
               matches = [event for event in events if event.get('Test') == test]

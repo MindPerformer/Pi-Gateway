@@ -19,10 +19,11 @@ import (
 
 // Store wraps a database/sql pool and exposes typed data access.
 type Store struct {
-	db           *sql.DB
-	path         string
-	driver       string
-	usagePricing atomic.Pointer[usagePricingProvider]
+	db            *sql.DB
+	path          string
+	driver        string
+	usagePricing  atomic.Pointer[usagePricingProvider]
+	usageRevision atomic.Uint64
 }
 
 // Options selects a persistence backend. DSN overrides Path for SQLite;

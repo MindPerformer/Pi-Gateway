@@ -28,14 +28,23 @@ type accountView struct {
 }
 
 func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	poolBefore := s.store.DB().Stats()
 	accounts, err := s.store.ListAccounts(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	listed := time.Now()
 	out := make([]accountView, 0, len(accounts))
 	for _, a := range accounts {
 		out = append(out, s.viewAccount(r.Context(), a))
+	}
+	if elapsed := time.Since(started); elapsed >= time.Second && s.logger != nil {
+		poolAfter := s.store.DB().Stats()
+		s.logger.Warn("accounts list slow", "account_count", len(accounts), "elapsed_ms", elapsed.Milliseconds(),
+			"list_ms", listed.Sub(started).Milliseconds(), "quota_ms", time.Since(listed).Milliseconds(),
+			"pool_waits", poolAfter.WaitCount-poolBefore.WaitCount, "pool_wait_ms", (poolAfter.WaitDuration - poolBefore.WaitDuration).Milliseconds())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"accounts": out})
 }

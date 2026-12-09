@@ -26,20 +26,24 @@ func (s *Service) UsagePricing(ctx context.Context) (store.UsagePriceFunc, error
 		factor      float64
 	}
 	type cachedRule struct {
-		rule   pricing.Rule
-		source string
-		ok     bool
+		calculator *pricing.CostCalculator
+		source     string
+		ok         bool
 	}
 	var rules sync.Map
 	return func(r store.UsageRecord) store.UsageValuation {
 		tier, source := pricing.BilledTierFromDetails(r.RequestedServiceTier, r.ServiceTier, r.BillingDetails)
 		at := time.UnixMilli(r.StartedAt)
 		input, cached, write, output := count(r.InputTokens), count(r.CachedTokens), count(r.CacheWriteTokens), count(r.OutputTokens)
-		key := ruleKey{r.Model, tier, pricing.APITierFactor(r.Model, tier, at)}
+		key := ruleKey{r.Model, tier, snapshot.PriceTimeFactor(r.Model, tier, at)}
 		value, found := rules.Load(key)
 		if !found {
 			rule, priceSource, ok := snapshot.LookupAt(r.Model, tier, overrides, at)
-			value = cachedRule{rule, priceSource, ok}
+			selected := cachedRule{source: priceSource, ok: ok}
+			if ok {
+				selected.calculator = pricing.CompileCost(rule)
+			}
+			value = selected
 			rules.Store(key, value)
 		}
 		selected := value.(cachedRule)
@@ -48,14 +52,7 @@ func (s *Service) UsagePricing(ctx context.Context) (store.UsagePriceFunc, error
 		// absent from older records are zero, like the upstream parser.
 		hasUsage := r.Outcome != "running" && r.InputTokens != nil && r.OutputTokens != nil
 		if hasUsage && selected.ok {
-			if cost, ok := pricing.Cost(selected.rule, input, cached, write, output); ok {
-				v.CostMicros = &cost
-			}
-			base := selected.rule
-			base.LongContextThreshold, base.LongContext, base.UnpricedLongContext = 0, nil, false
-			if cost, ok := pricing.Cost(base, input, cached, write, output); ok {
-				v.BaseCostMicros = &cost
-			}
+			setUsageAmounts(&v, selected.calculator, input, cached, write, output)
 		}
 		// Only the paginated detail view needs an explanation. Aggregations
 		// avoid serializing two full price breakdowns per historical request.
@@ -74,6 +71,16 @@ func (s *Service) UsagePricing(ctx context.Context) (store.UsagePriceFunc, error
 		}
 		return v
 	}, nil
+}
+
+func setUsageAmounts(v *store.UsageValuation, calculator *pricing.CostCalculator, input, cached, write, output int64) {
+	cost, base, costOK, baseOK := calculator.CostAndBase(input, cached, write, output)
+	if costOK {
+		v.CostMicros = &cost
+	}
+	if baseOK {
+		v.BaseCostMicros = &base
+	}
 }
 
 func count(v *int64) int64 {

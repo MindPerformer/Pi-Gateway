@@ -248,6 +248,9 @@ func (s *Store) ApplyUsageRepricing(ctx context.Context, token string, updates [
 		if err := tx.Commit(); err != nil {
 			return UsageRepricingResult{}, err
 		}
+		if result.Updated > 0 {
+			s.usageRevision.Add(1)
+		}
 		return result, nil
 	})
 }

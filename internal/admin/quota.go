@@ -53,13 +53,20 @@ type quotaWindowCost struct {
 }
 
 func (s *Server) buildQuotaView(ctx context.Context, account *store.Account) quotaView {
+	if account == nil {
+		return s.calculateQuotaView(ctx, nil)
+	}
+	return s.cachedQuotaView(ctx, account)
+}
+
+func (s *Server) calculateQuotaView(ctx context.Context, account *store.Account) quotaView {
 	view := quotaView{
 		Windows:     []quota.Window{},
 		WindowCosts: []quotaWindowCost{},
 		Available:   s.accounts.QuotaClient() != nil,
 	}
 	if account != nil {
-		view.Cost, _ = s.store.AccountUsageCost(ctx, account.ID, store.UsageRange{}, 0)
+		view.Cost = s.quotaAccountCost(ctx, account.ID)
 	}
 	// Quota state is produced by the Codex credential; without one there is no
 	// authoritative snapshot to show, so no account-facing response may expose a
@@ -79,12 +86,9 @@ func (s *Server) buildQuotaView(ctx context.Context, account *store.Account) quo
 		view.Windows = snapshot.Report.Windows
 		view.Session = quota.FindWindow(snapshot.Report.Windows, "codex", quota.KindShortTerm)
 		view.Weekly = quota.FindWindow(snapshot.Report.Windows, "codex", quota.KindWeekly)
-		asOf := snapshot.Report.FetchedAt
 		// Legacy reports may lack fetched_at. A failed refresh updates the account
 		// timestamp without updating the report, so it cannot be used in that case.
-		if asOf == 0 && account.QuotaError == "" && snapshot.Report.Error == "" {
-			asOf = account.QuotaUpdatedAt
-		}
+		asOf := quotaSnapshotTime(account, snapshot.Report)
 		for _, window := range view.Windows {
 			// Additional buckets do not identify which model requests consumed them.
 			if window.LimitID == "codex" {
@@ -94,6 +98,18 @@ func (s *Server) buildQuotaView(ctx context.Context, account *store.Account) quo
 		}
 	}
 	return view
+}
+
+func (s *Server) quotaAccountCost(ctx context.Context, accountID int64) *store.UsageCost {
+	if data, ok := ctx.Value(quotaQueryContextKey{}).(*quotaQueryData); ok {
+		if data.err != nil {
+			return nil
+		}
+		cost := data.usage.Cost
+		return &cost
+	}
+	cost, _ := s.store.AccountUsageCost(ctx, accountID, store.UsageRange{}, 0)
+	return cost
 }
 
 func (s *Server) buildQuotaWindowCost(ctx context.Context, accountID int64, window quota.Window, asOf, now int64) quotaWindowCost {

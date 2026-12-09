@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const QuotaEstimateSchemaSQL = `
@@ -92,7 +94,25 @@ func (s *Store) GetQuotaEstimate(ctx context.Context, accountID int64, limitID, 
 	return r, err
 }
 
+var ErrQuotaEstimateBusy = errors.New("store: quota estimate account is busy")
+
 func (s *Store) SaveQuotaEstimate(ctx context.Context, r *QuotaEstimate) error {
+	return s.saveQuotaEstimate(ctx, r, false)
+}
+
+// TrySaveQuotaEstimate keeps an opportunistic display calculation from waiting
+// behind a PostgreSQL account writer. The caller may still show its calculated
+// value and try persistence on a later read.
+func (s *Store) TrySaveQuotaEstimate(ctx context.Context, r *QuotaEstimate) error {
+	err := s.saveQuotaEstimate(ctx, r, true)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+		return ErrQuotaEstimateBusy
+	}
+	return err
+}
+
+func (s *Store) saveQuotaEstimate(ctx context.Context, r *QuotaEstimate, noWait bool) error {
 	if r == nil || r.AccountID <= 0 {
 		return errors.New("store: invalid quota estimate")
 	}
@@ -100,14 +120,14 @@ func (s *Store) SaveQuotaEstimate(ctx context.Context, r *QuotaEstimate) error {
 		if r.ExpectedRefreshToken != "" {
 			// Hold the same account lock as unlink/relink until the estimate
 			// commits; a predicate-only INSERT can race a concurrent clear.
-			account, err := lockModelCatalogAccount(ctx, tx, r.AccountID)
+			refreshToken, err := lockQuotaEstimateAccount(ctx, tx, r.AccountID, noWait)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
 			if err != nil {
 				return err
 			}
-			if account.CodexRefreshToken != r.ExpectedRefreshToken {
+			if refreshToken != r.ExpectedRefreshToken {
 				return nil
 			}
 		}
@@ -120,6 +140,19 @@ func (s *Store) SaveQuotaEstimate(ctx context.Context, r *QuotaEstimate) error {
 		}
 		return tx.Commit()
 	})
+}
+
+func lockQuotaEstimateAccount(ctx context.Context, tx *storeTx, accountID int64, noWait bool) (string, error) {
+	if noWait && tx.store.driver == "postgres" {
+		var refresh string
+		err := tx.QueryRowContext(ctx, `SELECT codex_refresh_token FROM accounts WHERE id=? FOR UPDATE NOWAIT`, accountID).Scan(&refresh)
+		return refresh, err
+	}
+	account, err := lockModelCatalogAccount(ctx, tx, accountID)
+	if err != nil {
+		return "", err
+	}
+	return account.CodexRefreshToken, nil
 }
 
 // An account row can be relinked to a different subscription. Do not carry a

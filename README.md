@@ -346,6 +346,13 @@ HTTP 客户端需要稳定的 `prompt_cache_key` 或会话头，才能跨请求�
 全量恢复再次失败时直接返回错误；若新连接仅在握手阶段失败，仍可沿已有规则回退 HTTP/SSE。
 客户端显式提交的“父 ID + 增量”请求没有完整历史保证，继续要求其原连接有效。
 
+抓包和用量中的 `websocket` 表示实际尝试的传输协议，配置中的 `websocket-cached` 表示允许
+复用连接的策略。判断是否复用，应查看抓包时间线的 `internal / transport / ws_session`：
+`connection_reused` 表示是否借到原连接，`continuation_mode` 表示全量、自动增量或显式父响应；
+`reason` 说明新建连接、历史或参数不匹配、基线不可用等原因。相同内容也输出到 Debug 日志，
+全量恢复及 HTTP/SSE 回退会输出带请求关联字段的 Warn 日志。
+配置优先级、会话边界、日志字段与参考实现见 [WebSocket 会话诊断](docs/websocket-sessions.md)。
+
 Codex 的 `response.interrupt` 控制帧会即时发送到活动响应占用的原上游 WebSocket，
 要求 `response_id` 匹配且 `mode` 为 `discard_partial_items`；重复中断只发送一次。
 上游确认 `response.incomplete` 且原因为 `interrupted` 后可继续使用原连接续接。

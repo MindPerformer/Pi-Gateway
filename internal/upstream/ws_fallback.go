@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
-	"time"
 )
 
 // wsContinuationRejection is internal proof that an automatically shortened
@@ -80,12 +80,19 @@ func (x *wsExchange) rejectContinuation(ctx context.Context, event *Event, failu
 }
 
 func (x *wsExchange) observeFullFallback(rejected *wsContinuationRejection) {
-	var detail *FailureError
-	if errors.As(rejected, &detail) {
-		x.client.cfg.Logger.Warn("websocket continuation rejected; retrying complete input", "code", detail.Code)
+	if d := x.request.wsDiagnostic; d != nil {
+		observation := *d
+		observation.Phase, observation.Reason = "fallback_full", "continuation_rejected"
+		observation.ErrorCode = wsDiagnosticErrorCode(rejected)
+		x.client.emitWSSession(x.request, observation, slog.LevelWarn)
 	}
 	if x.request.Sink != nil {
 		x.request.Sink.OnFrame("out", "transport", "fallback_full", []byte(rejected.Error()), nil)
+	}
+	if d := x.request.wsDiagnostic; d != nil {
+		d.Attempt++
+		d.ConnectionID, d.ConnectionReused = "", false
+		d.ContinuationMode, d.Reason = "full", "continuation_rejected"
 	}
 }
 
@@ -111,7 +118,7 @@ func (x *wsExchange) reconnect(ctx context.Context) error {
 		// sent no create. Existing HTTP fallback can still send the full body.
 		return &transportError{err: err, transport: "websocket", requestNotSent: true}
 	}
-	conn := &wsConn{socket: socket, id: newConnectionID(), createdAt: time.Now(), busy: true}
+	conn := newWSConnection(x.request, socket)
 	if !x.client.pool.register(x.key, conn) {
 		closeWSHandshake(socket, response)
 		return fmt.Errorf("upstream: pool closed")
@@ -125,7 +132,7 @@ func (x *wsExchange) reconnect(ctx context.Context) error {
 func (p *wsPool) reserveReplacement(key string, conn *wsConn) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.removeLocked(key, conn)
+	p.removeReasonLocked(key, conn, "continuation_rejected")
 	if p.closed {
 		return fmt.Errorf("upstream: pool closed")
 	}

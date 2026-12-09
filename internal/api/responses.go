@@ -115,6 +115,10 @@ func (s *Server) newUpstreamRequest(ctx context.Context, p *prepared) (*upstream
 	// identity to distinguish SIWC from other configured upstream credentials.
 	piwire.SanitizeAccountHeaders(sseHeaders, accountID)
 	piwire.SanitizeAccountHeaders(wsHeaders, accountID)
+	requestID, clientTransport := "", ""
+	if p.Usage != nil {
+		requestID, clientTransport = p.Usage.requestID, p.Usage.clientTransport
+	}
 	return &upstream.Request{
 		CompactionMode:     p.CompactionMode,
 		CompactionModel:    p.CompactionModel,
@@ -133,6 +137,10 @@ func (s *Server) newUpstreamRequest(ctx context.Context, p *prepared) (*upstream
 		CodexBridge:        p.CodexBridge,
 		AccountID:          p.Account.ID,
 		Transport:          p.Transport,
+		TransportSource:    p.TransportSource,
+		RequestID:          requestID,
+		ClientTransport:    clientTransport,
+		SessionSource:      p.SessionSource,
 		Sink:               p.sink(),
 		PreviousResponseID: p.PreviousResponseID,
 	}, nil

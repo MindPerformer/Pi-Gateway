@@ -170,42 +170,65 @@ func jsonEqual(a, b any) bool {
 // buildDeltaBody rewrites a full request body into the incremental continuation Pi
 // sends on a reused socket. It reports ok=false when the cached state does not apply.
 func buildDeltaBody(body []byte, cont *wsContinuation, profiles ...codexbridge.Profile) ([]byte, bool) {
+	out, reason := buildDeltaBodyWithReason(body, cont, profiles...)
+	return out, reason == "matched"
+}
+
+// buildDeltaBodyWithReason preserves the matching rules while reporting why the
+// complete request must be retained. No body or mismatched value enters a log.
+func buildDeltaBodyWithReason(body []byte, cont *wsContinuation, profiles ...codexbridge.Profile) ([]byte, string) {
 	var profile codexbridge.Profile
 	if len(profiles) > 0 {
 		profile = profiles[0]
 	}
-	if cont == nil || cont.lastResponseID == "" || !profile.Valid() || !cont.codexBridge.Valid() || profile != cont.codexBridge {
-		return nil, false
+	if reason := deltaBaselineReason(cont, profile); reason != "" {
+		return nil, reason
 	}
 	exceptInput, input, ok := bodyExceptInput(body)
-	if !ok || !bytes.Equal(exceptInput, cont.bodyExceptInput) {
-		return nil, false
+	if !ok {
+		return nil, "invalid_body"
+	}
+	if !bytes.Equal(exceptInput, cont.bodyExceptInput) {
+		return nil, "options_mismatch"
 	}
 	var original map[string]any
 	if err := json.Unmarshal(body, &original); err != nil {
-		return nil, false
+		return nil, "invalid_body"
 	}
 	if previous, present := original["previous_response_id"]; present && previous != nil {
 		// Explicit continuation is already incremental. Never strip its prefix,
 		// even when it happens to equal part of the previous complete input.
-		return nil, false
+		return nil, "explicit_parent"
 	}
 	delta := inputDelta(input, cont)
 	if delta == nil {
-		return nil, false
+		return nil, "history_mismatch"
 	}
+	return marshalDeltaBody(body, cont.lastResponseID, delta)
+}
 
+func deltaBaselineReason(cont *wsContinuation, profile codexbridge.Profile) string {
+	if cont == nil || cont.lastResponseID == "" {
+		return "no_baseline"
+	}
+	if !profile.Valid() || !cont.codexBridge.Valid() || profile != cont.codexBridge {
+		return "profile_mismatch"
+	}
+	return ""
+}
+
+func marshalDeltaBody(body []byte, previous string, delta []any) ([]byte, string) {
 	var decoded map[string]any
 	if err := json.Unmarshal(body, &decoded); err != nil {
-		return nil, false
+		return nil, "invalid_body"
 	}
-	decoded["previous_response_id"] = cont.lastResponseID
+	decoded["previous_response_id"] = previous
 	decoded["input"] = delta
 	out, err := piwire.MarshalWithPreferredOrder(decoded)
 	if err != nil {
-		return nil, false
+		return nil, "invalid_body"
 	}
-	return out, true
+	return out, "matched"
 }
 
 // responseItemsFromTerminal extracts the assistant items a completed response

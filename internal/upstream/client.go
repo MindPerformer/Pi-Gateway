@@ -223,7 +223,8 @@ type StreamResult struct {
 //     setup failures known to precede sending response.create
 //
 // All WebSocket preferences may fall back on those same pre-send setup failures.
-// Once response.create may have been sent, no transport change can replay it.
+// An explicitly rejected automatic delta can first recover its full input once;
+// ambiguous writes, disconnects and responses already in progress are not replayed.
 func (c *Client) Stream(ctx context.Context, req *Request, onEvent func(*Event) error) (*StreamResult, error) {
 	if c.cfg.CancelDrainTimeout > 0 && !req.Compact {
 		drain := newCancelDrain(ctx, c.cfg.CancelDrainTimeout, c.closeCtx)
@@ -311,8 +312,9 @@ type transportError struct {
 	err           error
 	eventsEmitted bool
 	transport     string
-	// requestNotSent is affirmative proof that response.create was never written.
-	// The zero value means it may have been sent/executed, including partial writes.
+	// requestNotSent proves the current attempt never wrote response.create.
+	// A preceding attempt, if any, was affirmatively rejected before execution.
+	// The zero value means this attempt may have executed, including partial writes.
 	requestNotSent bool
 }
 

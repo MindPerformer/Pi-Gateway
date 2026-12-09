@@ -250,6 +250,14 @@ func (s *Store) ApplyUsageRepricing(ctx context.Context, token string, updates [
 		}
 		if result.Updated > 0 {
 			s.usageRevision.Add(1)
+			seen := make(map[int64]struct{}, result.Updated)
+			for _, update := range updates {
+				accountID := update.Record.AccountID
+				if _, ok := seen[accountID]; !ok {
+					s.bumpAccountUsageRevision(accountID)
+					seen[accountID] = struct{}{}
+				}
+			}
 		}
 		return result, nil
 	})

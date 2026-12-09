@@ -161,6 +161,7 @@ func snapshotWindows() []accountSnapshotWindow {
 		{name: "not_yet_settled", since: 100, interval: UsageRange{Start: 150, End: 152}, settledBefore: 299},
 		{name: "settled_after_boundary", since: 150, interval: UsageRange{Start: 150, End: 152}, settledBefore: 301},
 		{name: "empty_window", since: 200, interval: UsageRange{Start: 200, End: 200}},
+		{name: "reversed_window", since: 200, interval: UsageRange{Start: 200, End: 100}},
 	}
 }
 
@@ -274,5 +275,51 @@ func assertSnapshotRecordedPrecedence(t *testing.T, s *Store, current bool) {
 		if err != nil || *got != want {
 			t.Fatalf("recorded/current price precedence at %d: got=%+v want=%+v err=%v", at, got, want, err)
 		}
+	}
+}
+
+
+// BenchmarkAccountUsageSnapshotQuotaUsage measures a short rolling quota
+// window against a long retained account history. The lookup should visit
+// only the matching time slice, not every retained call.
+func BenchmarkAccountUsageSnapshotQuotaUsage(b *testing.B) {
+	const count = 100_000
+	const minute = int64(60_000)
+	snapshot := &AccountUsageSnapshot{calls: make([]QuotaUsageCall, count)}
+	for i := range snapshot.calls {
+		at := int64(i) * minute
+		snapshot.calls[i] = QuotaUsageCall{
+			At: at, CompletedAt: at + 1, Succeeded: true, Billable: true,
+			Priced: true, CostMicros: 10, BaseCostMicros: 5,
+		}
+	}
+	start := int64(count-300) * minute
+	interval := UsageRange{Start: start, End: start + 300*minute}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		got := snapshot.QuotaUsage(interval, 0, nil)
+		if got.Usage.PricedRequests != 300 || got.Usage.CostMicros != 3000 {
+			b.Fatalf("unexpected window aggregate: %+v", got)
+		}
+	}
+}
+
+func TestAccountUsageRevisionUsesPersistedAccount(t *testing.T) {
+	s := openTestStore(t)
+	r := snapshotUsage(100, "settlement-account")
+	id, err := s.StartUsageRecord(t.Context(), &r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	own, other := s.AccountUsageRevision(42), s.AccountUsageRevision(43)
+	r.AccountID = 43 // Finish updates the existing row, not its account.
+	r.Outcome = "succeeded"
+	r.CompletedAt = 110
+	if err := s.FinishUsageRecord(t.Context(), id, &r); err != nil {
+		t.Fatal(err)
+	}
+	if s.AccountUsageRevision(42) == own || s.AccountUsageRevision(43) != other {
+		t.Fatal("settlement did not invalidate the persisted account")
 	}
 }

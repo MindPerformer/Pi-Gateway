@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"sort"
 )
 
 // QuotaUsageCall retains only the data needed by quota-window and delta fits.
@@ -40,9 +41,11 @@ func (s *Store) LoadAccountUsageSnapshot(ctx context.Context, accountID, quotaSi
 		out.Cost = *cost
 	}
 	if quotaPrice != nil {
+		revision := s.QuotaCoverageRevision()
 		if err := s.QueryRowContext(ctx, `SELECT coalesce(min(started_at),0) FROM usage_records WHERE outcome<>'running'`).Scan(&out.FirstOwnAt); err != nil {
 			return nil, err
 		}
+		s.observeUsageCoverage(out.FirstOwnAt, revision)
 	}
 	if price == nil && quotaPrice == nil {
 		return out, nil
@@ -56,7 +59,18 @@ func (s *Store) LoadAccountUsageSnapshot(ctx context.Context, accountID, quotaSi
 	err = s.walkUsageValuations(ctx, where, args, func(r UsageRecord) {
 		out.addRecord(r, price, quotaPrice, quotaSince)
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	// A quota window is a time slice of this account's compact ledger. Sort
+	// once here so every window can seek directly to its own interval.
+	sort.Slice(out.calls, func(i, j int) bool {
+		if out.calls[i].At != out.calls[j].At {
+			return out.calls[i].At < out.calls[j].At
+		}
+		return out.calls[i].CompletedAt < out.calls[j].CompletedAt
+	})
+	return out, nil
 }
 
 func (s *AccountUsageSnapshot) addRecord(r UsageRecord, price UsagePriceFunc,
@@ -100,7 +114,18 @@ func newQuotaUsageCall(r UsageRecord, price func(UsageRecord) (int64, int64, boo
 
 func (s *AccountUsageSnapshot) QuotaUsage(interval UsageRange, settledBefore int64, visit func(QuotaUsageCall)) *QuotaUsageCost {
 	out := &QuotaUsageCost{FirstOwnAt: s.FirstOwnAt}
-	for _, c := range s.calls {
+	lo := 0
+	if interval.Start != 0 {
+		lo = sort.Search(len(s.calls), func(i int) bool { return s.calls[i].At >= interval.Start })
+	}
+	hi := len(s.calls)
+	if interval.End != 0 {
+		hi = sort.Search(len(s.calls), func(i int) bool { return s.calls[i].At >= interval.End })
+	}
+	if hi < lo {
+		hi = lo
+	}
+	for _, c := range s.calls[lo:hi] {
 		if !quotaCallIncluded(c, interval, settledBefore) {
 			continue
 		}

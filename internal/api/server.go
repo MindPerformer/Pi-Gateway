@@ -138,11 +138,13 @@ type prepared struct {
 	SessionID          string // Internal session, always set for upstream connection pooling.
 	WireSessionID      string // Only the client's explicit session hints reach the wire.
 	PoolSessionID      string // Opaque downstream scope; never sent on the wire.
+	SessionSource      string // Diagnostic source of the incoming logical session hint.
 	PreviousResponseID string
 	Continuation       *session.Record
 	CodexBridge        codexbridge.Profile // Bounded protocol metadata; never task content.
 	ResponseHeaders    http.Header         // Safe upstream retry metadata, independent of capture.
 	Transport          string
+	TransportSource    string // Account, API key, or global routing decision.
 	Recorder           *capture.Recorder
 	// Usage is the billing/statistics ledger entry; it is recorded even when
 	// diagnostic capture is off.
@@ -193,7 +195,7 @@ func (s *Server) prepare(ctx context.Context, r *http.Request, rawBody []byte, c
 	p := &prepared{
 		CompactionMode: rt.CompactionMode, CompactionModel: rt.CompactionModel, CompactionPrompt: rt.CompactionPrompt, Compact: compact, CompactDirect: compactDirect,
 		RuleEngine: engine, RuleVersion: version, Key: key, ClientBody: clientBody, ClientHeaders: r.Header.Clone(), Built: built, SessionID: sessionID,
-		WireSessionID: promptCacheKey, PoolSessionID: poolSessionID(ctx, sessionID),
+		WireSessionID: promptCacheKey, PoolSessionID: poolSessionID(ctx, sessionID), SessionSource: requestSessionSource(ctx, clientBody, r.Header),
 		WantsStream: wantsStream(clientBody), RawRequestBody: rawBody,
 		RuleContext: map[string]any{"original_model": clientBody["model"], "model": clientBody["model"], "settings": s.ruleSettings(rt), "wire_session_id": promptCacheKey, "client_headers": rules.RedactedHeaders(r.Header),
 			"compact": compact, "api_key_id": key.ID, "client_protocol": clientTransport,
@@ -241,6 +243,13 @@ func (s *Server) prepare(ctx context.Context, r *http.Request, rawBody []byte, c
 // default is SSE, so the client's own protocol never decides the upstream protocol
 // unless an operator explicitly asks for passthrough.
 func (s *Server) resolveTransport(rt *store.Settings, key *store.APIKey, account *store.Account, clientTransport string) string {
+	mode, _ := s.resolveTransportDecision(rt, key, account, clientTransport)
+	return mode
+}
+
+// resolveTransportDecision preserves the effective mode and its source separately
+// from the physical protocol later recorded by the usage and capture sinks.
+func (s *Server) resolveTransportDecision(rt *store.Settings, key *store.APIKey, account *store.Account, clientTransport string) (string, string) {
 	if account != nil {
 		switch strings.ToLower(strings.TrimSpace(account.UpstreamProtocol)) {
 		case "ws", "websocket", cachedWebSocketTransport:
@@ -248,15 +257,15 @@ func (s *Server) resolveTransport(rt *store.Settings, key *store.APIKey, account
 			// so the incremental-context path (previous_response_id + delta input)
 			// is used. The upstream client only understands these internal names,
 			// so "ws" must never be passed through verbatim.
-			return cachedWebSocketTransport
+			return cachedWebSocketTransport, "account"
 		case "sse":
-			return "sse"
+			return "sse", "account"
 		}
 	}
 	if key != nil && strings.TrimSpace(key.Transport) != "" {
-		return normalizeTransport(key.Transport, clientTransport)
+		return normalizeTransport(key.Transport, clientTransport), "api_key"
 	}
-	return normalizeTransport(rt.UpstreamTransport, clientTransport)
+	return normalizeTransport(rt.UpstreamTransport, clientTransport), "global"
 }
 
 func normalizeTransport(configured, clientTransport string) string {
@@ -963,15 +972,17 @@ func (s *Server) routePrepared(ctx context.Context, p *prepared, rt *store.Setti
 	}
 	p.AccountRelease = release
 	release = composeRelease(keyRelease, release)
-	transport := s.resolveTransport(rt, key, account, clientTransport)
+	transport, transportSource := s.resolveTransportDecision(rt, key, account, clientTransport)
 	if p.Compact {
 		transport = "sse" // Compaction is a separate HTTP operation, never a socket delta.
+		transportSource = "compaction"
 	}
 	if continuation != nil && transport != cachedWebSocketTransport && transport != "auto" {
 		release()
 		return continuationAPIError(session.ErrMiss)
 	}
 	p.Account, p.Release, p.Transport = account, release, transport
+	p.TransportSource = transportSource
 	p.RuleContext["account_id"], p.RuleContext["upstream_protocol"] = account.ID, transport
 	p.RuleContext["model"] = built.Model
 	if p.Recorder != nil {

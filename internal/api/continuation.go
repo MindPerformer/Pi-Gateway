@@ -26,6 +26,23 @@ func poolSessionID(ctx context.Context, logicalSession string) string {
 	return session.Fingerprint("downstream-pool", connection+"\x00"+logicalSession)
 }
 
+// requestSessionSource mirrors DeriveSessionID's priority without exposing the
+// client's session value. A request ID source may change on every HTTP turn.
+func requestSessionSource(ctx context.Context, body map[string]any, headers http.Header) string {
+	if value, _ := body["prompt_cache_key"].(string); strings.TrimSpace(value) != "" {
+		return "prompt_cache_key"
+	}
+	for _, name := range []string{"session-id", "session_id", "x-session-id", "x-client-request-id"} {
+		if strings.TrimSpace(headers.Get(name)) != "" {
+			return name
+		}
+	}
+	if connection, _ := ctx.Value(downstreamWSContextKey{}).(string); connection != "" {
+		return "downstream_websocket"
+	}
+	return "generated"
+}
+
 func (s *Server) resolveContinuation(ctx context.Context, keyID int64, raw any) (*session.Record, string, *apiError) {
 	if raw == nil {
 		return nil, "", nil

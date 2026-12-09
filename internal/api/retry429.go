@@ -172,9 +172,10 @@ func (s *Server) prepareRetryAccount(ctx context.Context, p *prepared, next *sto
 	if p.Usage != nil {
 		clientTransport = p.Usage.clientTransport
 	}
-	p.Transport = s.resolveTransport(s.settings.Get(), p.Key, next, clientTransport)
+	p.Transport, p.TransportSource = s.resolveTransportDecision(s.settings.Get(), p.Key, next, clientTransport)
 	if p.Compact {
 		p.Transport = "sse"
+		p.TransportSource = "compaction"
 	}
 	previousHeaders := p.ResponseHeaders
 	p.ResponseHeaders = nil

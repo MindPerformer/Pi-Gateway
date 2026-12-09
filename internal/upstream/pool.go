@@ -26,12 +26,13 @@ type wsConn struct {
 	busy           bool // pool.mu
 	dead           bool // stateMu
 	stateMu        sync.Mutex
-	idleTimer      *time.Timer     // pool.mu
-	ageTimer       *time.Timer     // pool.mu
-	record         *session.Record // pool.mu; only the latest successfully delivered response
-	baselineBytes  int64           // pool.mu
-	lastResponseID string          // exclusive pool lease
-	continuation   *wsContinuation // exclusive pool lease
+	idleTimer      *time.Timer         // pool.mu
+	ageTimer       *time.Timer         // pool.mu
+	record         *session.Record     // pool.mu; only the latest successfully delivered response
+	baselineBytes  int64               // pool.mu
+	diagnostic     wsSessionDiagnostic // pool.mu; safe metadata only, never a Sink
+	lastResponseID string              // exclusive pool lease
+	continuation   *wsContinuation     // exclusive pool lease
 }
 
 func (c *wsConn) markDead()    { c.stateMu.Lock(); c.dead = true; c.stateMu.Unlock() }
@@ -141,7 +142,7 @@ func (p *wsPool) acquired(ctx context.Context, key string) (*wsConn, error) {
 			entry.idleTimer = nil
 		}
 		if entry.isDead() || time.Since(entry.createdAt) >= p.maxAge {
-			p.removeLocked(key, entry)
+			p.removeReasonLocked(key, entry, p.discardReason(key, entry))
 			entry = nil
 		} else {
 			entry.busy = true
@@ -221,7 +222,7 @@ func (p *wsPool) register(key string, c *wsConn) bool {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if p.entries[key] == c {
-			p.removeLocked(key, c)
+			p.removeReasonLocked(key, c, "max_age")
 		}
 	})
 	return true
@@ -231,10 +232,11 @@ func (p *wsPool) put(key string, c *wsConn) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if key == "" || p.closed || c.isDead() || time.Since(c.createdAt) >= p.maxAge {
-		p.removeLocked(key, c)
+		p.removeReasonLocked(key, c, p.discardReason(key, c))
 		return
 	}
 	if old := p.entries[key]; old != nil && old != c {
+		p.logDiscardLocked(key, c, "superseded")
 		c.markDead()
 		_ = c.socket.Close()
 		return
@@ -246,7 +248,7 @@ func (p *wsPool) put(key string, c *wsConn) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if p.entries[key] == c && !c.busy && c.idleTimer == timer {
-			p.removeLocked(key, c)
+			p.removeReasonLocked(key, c, "idle_timeout")
 		}
 	})
 	c.idleTimer = timer
@@ -255,9 +257,29 @@ func (p *wsPool) put(key string, c *wsConn) {
 // Caller holds pool.mu. Do not mutate lease-owned continuation while a request
 // is active: closing the socket interrupts it, and its defer releases the lease.
 func (p *wsPool) removeLocked(key string, c *wsConn) {
+	p.removeReasonLocked(key, c, p.discardReason(key, c))
+}
+
+func (p *wsPool) discardReason(key string, c *wsConn) string {
+	switch {
+	case p.closed:
+		return "pool_closed"
+	case key == "":
+		return "unpooled_connection"
+	case c != nil && time.Since(c.createdAt) >= p.maxAge:
+		return "max_age"
+	case c != nil && c.isDead():
+		return "dead"
+	default:
+		return "discarded"
+	}
+}
+
+func (p *wsPool) removeReasonLocked(key string, c *wsConn, reason string) {
 	if c == nil {
 		return
 	}
+	p.logDiscardLocked(key, c, reason)
 	c.markDead()
 	if c.idleTimer != nil {
 		c.idleTimer.Stop()
@@ -290,7 +312,7 @@ func (p *wsPool) closeAll() {
 	p.closed = true
 	close(p.done)
 	for key, c := range p.entries {
-		p.removeLocked(key, c)
+		p.removeReasonLocked(key, c, "pool_closed")
 	}
 }
 func (p *wsPool) Size() int { p.mu.Lock(); defer p.mu.Unlock(); return len(p.entries) }
@@ -320,20 +342,39 @@ func (p *wsPool) resolve(keyID int64, responseID string) *session.Record {
 	return nil
 }
 func (p *wsPool) setBaseline(key string, c *wsConn, baseline *wsContinuation, size int64, record *session.Record) {
+	p.setBaselineWithReason(key, c, baseline, size, record)
+}
+
+func (p *wsPool) setBaselineWithReason(key string, c *wsConn, baseline *wsContinuation, size int64, record *session.Record) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.entries[key] != c || c.isDead() {
-		return
+		return "connection_unavailable"
 	}
 	p.totalBaselineBytes -= c.baselineBytes
 	c.baselineBytes = 0
 	c.continuation = nil
-	if baseline != nil && size <= p.maxBaselineBytes && size <= p.maxTotalBaselineBytes-p.totalBaselineBytes {
+	reason := p.baselineRetentionReason(baseline, size)
+	if reason == "retained" {
 		c.continuation = baseline
 		c.baselineBytes = size
 		p.totalBaselineBytes += size
 	}
 	c.record = record
+	return reason
+}
+
+func (p *wsPool) baselineRetentionReason(baseline *wsContinuation, size int64) string {
+	switch {
+	case baseline == nil:
+		return "no_baseline"
+	case size > p.maxBaselineBytes:
+		return "baseline_too_large"
+	case size > p.maxTotalBaselineBytes-p.totalBaselineBytes:
+		return "baseline_budget_exceeded"
+	default:
+		return "retained"
+	}
 }
 
 // evictIdleForReservationLocked requires p.mu and never evicts a busy lane.
@@ -342,7 +383,7 @@ func (p *wsPool) evictIdleForReservationLocked() {
 		for candidate, conn := range p.entries {
 			slot := p.slots[candidate]
 			if !conn.busy && (slot == nil || !slot.busy) {
-				p.removeLocked(candidate, conn)
+				p.removeReasonLocked(candidate, conn, "capacity")
 				break
 			}
 		}

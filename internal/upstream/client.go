@@ -165,6 +165,14 @@ func (c *Client) Close() {
 
 // Request describes one upstream call.
 type Request struct {
+	// Diagnostic metadata is gateway-owned; never put credentials or request
+	// contents in these fields. It does not participate in routing or pool keys.
+	RequestID       string
+	SessionSource   string
+	ClientTransport string
+	TransportSource string
+	wsDiagnostic    *wsSessionDiagnostic
+
 	// CompactionMode: on uses model summaries directly, auto tries native first,
 	// off uses native only. Empty keeps auto for internal legacy callers.
 	CompactionMode   string
@@ -247,6 +255,7 @@ func (c *Client) stream(ctx context.Context, req *Request, onEvent func(*Event) 
 	}
 	copyReq := *req
 	copyReq.Body = body
+	copyReq.wsDiagnostic = nil
 	req = &copyReq
 	if req.Compact {
 		switch req.CompactionMode {
@@ -294,7 +303,7 @@ func (c *Client) streamWSOrSSE(ctx context.Context, req *Request, onEvent func(*
 	if err == nil || req.DisableTransportFallback || cancelDrainSendError(ctx) != nil || !canFallbackToSSE(err) {
 		return res, err
 	}
-	c.cfg.Logger.Warn("websocket transport failed; falling back to SSE", "error", err)
+	c.observeSSEFallback(req, err)
 	if sink := req.Sink; sink != nil {
 		sink.OnFrame("out", "transport", "fallback_sse", []byte(err.Error()), nil)
 	}

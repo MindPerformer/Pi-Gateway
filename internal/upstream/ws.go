@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -88,15 +89,19 @@ func (c *Client) streamWS(ctx context.Context, req *Request, onEvent func(*Event
 	if usePool && c.cfg.Pool {
 		key = c.requestPoolKey(req)
 	}
+	req.wsDiagnostic = c.newWSSessionDiagnostic(req, key)
 
 	explicit := req.PreviousResponseID != ""
 	if explicit {
 		r := req.Continuation
 		if !c.validWSContinuation(req, r) {
+			c.observeWSSession(req, "prepare_failed", "continuation_unavailable", slog.LevelDebug)
 			return nil, continuationMismatch()
 		}
 		key = r.SessionID // trusted opaque original pool scope, not this downstream's ID
+		req.wsDiagnostic.PoolScopeSource = "continuation_record"
 	}
+	req.wsDiagnostic.PoolKeyFP = diagnosticFingerprint("ws-pool-key", key)
 	// Observe the attempt before dialing so rejected upgrades retain their URL
 	// and headers. The request body is observed only once a socket is acquired.
 	if req.Sink != nil {
@@ -104,16 +109,13 @@ func (c *Client) streamWS(ctx context.Context, req *Request, onEvent func(*Event
 	}
 	conn, reused, result, err := c.acquireWSConnection(ctx, req, key, explicit)
 	if err != nil {
+		c.observeWSFailure(req, "prepare_failed", err)
 		return result, err
 	}
 
-	frame, automaticDelta := fullFrame, false
-	if usePool && !explicit && reused && conn.continuation != nil {
-		frame, automaticDelta = c.continuedWSFrame(req, conn, key, frame)
-	}
-
 	exchange := wsExchange{client: c, request: req, onEvent: onEvent, connection: conn, key: key,
-		usePool: usePool, explicit: explicit, automaticDelta: automaticDelta, result: result, control: control, keep: true}
+		usePool: usePool, explicit: explicit, result: result, control: control, keep: true}
+	frame := exchange.prepareFrame(fullFrame, reused)
 	defer func() { c.releaseWSConnection(ctx, key, exchange.connection, exchange.keep) }()
 	result, err = exchange.run(ctx, frame)
 	var rejected *wsContinuationRejection
@@ -125,6 +127,7 @@ func (c *Client) streamWS(ctx context.Context, req *Request, onEvent func(*Event
 	}
 	exchange.observeFullFallback(rejected)
 	if err := exchange.reconnect(ctx); err != nil {
+		c.observeWSFailure(req, "prepare_failed", err)
 		return exchange.result, err
 	}
 	// The original body still contains every history item. Disabling delta for
@@ -167,11 +170,14 @@ func (x *wsExchange) run(ctx context.Context, frame []byte) (*StreamResult, erro
 	}()
 
 	// Record the actual response.create body, including any safe cached delta.
+	x.client.observeWSSession(x.request, "prepared", x.request.wsDiagnostic.Reason, slog.LevelDebug)
 	x.client.observeWSRequest(x.request, frame)
 
 	if err := writeWSRequest(ctx, conn, frame); err != nil {
+		x.client.observeWSFailure(x.request, "write_failed", err)
 		return x.result, err
 	}
+	x.client.observeWSSession(x.request, "sent", x.request.wsDiagnostic.Reason, slog.LevelDebug)
 
 	return x.readLoop(ctx)
 }
@@ -260,6 +266,7 @@ func (x *wsExchange) readLoop(ctx context.Context) (*StreamResult, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			x.keep = false
+			x.client.observeWSFailure(x.request, "read_failed", err)
 			return x.result, err
 		}
 		_ = x.connection.socket.SetReadDeadline(time.Now().Add(idle))
@@ -269,12 +276,15 @@ func (x *wsExchange) readLoop(ctx context.Context) (*StreamResult, error) {
 			x.control.flush(x.request.Sink)
 		}
 		if err != nil {
-			return x.result, x.readError(ctx, err, idle)
+			readErr := x.readError(ctx, err, idle)
+			x.client.observeWSFailure(x.request, "read_failed", readErr)
+			return x.result, readErr
 		}
 
 		var decoded map[string]any
 		if err := json.Unmarshal(payload, &decoded); err != nil {
 			x.connection.markDead()
+			x.client.observeWSSession(x.request, "read_failed", "invalid_json", slog.LevelWarn)
 			return x.result, &transportError{
 				err:           fmt.Errorf("upstream: invalid websocket JSON: %w", err),
 				eventsEmitted: x.emitted,
@@ -390,25 +400,44 @@ func (x *wsExchange) finishTerminal(ctx context.Context, ready bool, responseID 
 	if ready && ctx.Err() == nil && !cancelDrainAbandoned(ctx) && !x.connection.isDead() {
 		// Only a successfully delivered terminal may advance local readiness.
 		x.connection.lastResponseID = responseID
-		var baseline *wsContinuation
-		var size int64
-		// Explicit input is already a delta, not a full-history baseline.
-		// An omitted/null output is unknown, not an empty response: using it
-		// would resend prior assistant items after their parent response ID.
-		output := responseItemsFromTerminal(decoded)
-		if x.usePool && !x.explicit && output != nil && int64(len(x.request.Body)) <= x.client.cfg.MaxBaselineBytes {
-			if exceptInput, input, ok := bodyExceptInput(x.request.Body); ok {
-				baseline = &wsContinuation{bodyExceptInput: exceptInput, lastInput: input,
-					lastResponseItems: output, lastResponseID: responseID, codexBridge: x.request.CodexBridge}
-				size = baseline.size()
-			}
+		baseline, size, reason := x.terminalBaseline(responseID, decoded)
+		retention := x.client.pool.setBaselineWithReason(x.key, x.connection, baseline, size, record)
+		if baseline != nil {
+			reason = retention
 		}
-		x.client.pool.setBaseline(x.key, x.connection, baseline, size, record)
+		x.client.observeWSSession(x.request, "baseline", reason, slog.LevelDebug)
 	} else {
 		// incomplete/done-with-failed-status must never retain a ready parent.
 		x.keep = false
 		x.connection.markDead()
+		x.client.observeWSSession(x.request, "baseline", "terminal_not_ready", slog.LevelDebug)
 	}
+}
+
+func (x *wsExchange) terminalBaseline(responseID string, decoded map[string]any) (*wsContinuation, int64, string) {
+	// Explicit input is already a delta, not a full-history baseline. An unknown
+	// output must never become an empty baseline and cause assistant items to replay.
+	switch {
+	case !x.usePool:
+		return nil, 0, "mode_unpooled"
+	case x.explicit:
+		return nil, 0, "explicit_parent"
+	case !x.client.cfg.Pool:
+		return nil, 0, "pool_disabled"
+	case int64(len(x.request.Body)) > x.client.cfg.MaxBaselineBytes:
+		return nil, 0, "baseline_too_large"
+	}
+	output := responseItemsFromTerminal(decoded)
+	if output == nil {
+		return nil, 0, "unknown_output"
+	}
+	exceptInput, input, ok := bodyExceptInput(x.request.Body)
+	if !ok {
+		return nil, 0, "invalid_body"
+	}
+	baseline := &wsContinuation{bodyExceptInput: exceptInput, lastInput: input,
+		lastResponseItems: output, lastResponseID: responseID, codexBridge: x.request.CodexBridge}
+	return baseline, baseline.size(), "retained"
 }
 
 func (c *Client) acquireWSConnection(ctx context.Context, req *Request, key string, explicit bool) (*wsConn, bool, *StreamResult, error) {
@@ -438,7 +467,7 @@ func (c *Client) acquireWSConnection(ctx context.Context, req *Request, key stri
 			c.pool.release(key)
 			return nil, false, result, &transportError{err: err, transport: "websocket", requestNotSent: true}
 		}
-		conn = &wsConn{socket: fresh, id: newConnectionID(), createdAt: time.Now(), busy: true}
+		conn = newWSConnection(req, fresh)
 		if !c.pool.register(key, conn) {
 			c.pool.discard(key, conn)
 			return nil, false, nil, fmt.Errorf("upstream: pool closed")
@@ -448,19 +477,49 @@ func (c *Client) acquireWSConnection(ctx context.Context, req *Request, key stri
 	return conn, reused, result, nil
 }
 
-func (c *Client) continuedWSFrame(req *Request, conn *wsConn, key string, frame []byte) ([]byte, bool) {
-	continued := false
-	if deltaBody, ok := buildDeltaBody(req.Body, conn.continuation, req.CodexBridge); ok {
+func newWSConnection(req *Request, socket *websocket.Conn) *wsConn {
+	conn := &wsConn{socket: socket, id: newConnectionID(), createdAt: time.Now(), busy: true}
+	if req.wsDiagnostic != nil {
+		req.wsDiagnostic.ConnectionID = conn.id
+		conn.diagnostic = *req.wsDiagnostic
+	}
+	return conn
+}
+
+func (c *Client) continuedWSFrame(req *Request, conn *wsConn, key string, frame []byte) ([]byte, bool, string) {
+	deltaBody, reason := buildDeltaBodyWithReason(req.Body, conn.continuation, req.CodexBridge)
+	if reason == "matched" {
 		if deltaFrame, err := buildWSFrame(deltaBody); err == nil {
-			frame = deltaFrame
-			continued = true
+			return deltaFrame, true, reason
+		}
+		reason = "frame_build_failed"
+	}
+	c.pool.setBaseline(key, conn, nil, 0, nil)
+	return frame, false, reason
+}
+
+func (x *wsExchange) prepareFrame(frame []byte, reused bool) []byte {
+	d := x.request.wsDiagnostic
+	d.ConnectionID, d.ConnectionReused = x.connection.id, reused
+	switch {
+	case x.explicit:
+		d.ContinuationMode, d.Reason = "explicit_parent", "explicit_parent"
+	case !x.usePool:
+		d.Reason = "mode_unpooled"
+	case !x.client.cfg.Pool:
+		d.Reason = "pool_disabled"
+	case !reused:
+		d.Reason = "no_entry"
+	case x.connection.continuation == nil:
+		d.Reason = "no_baseline"
+	default:
+		frame, x.automaticDelta, d.Reason = x.client.continuedWSFrame(x.request, x.connection, x.key, frame)
+		if x.automaticDelta {
+			d.ContinuationMode = "automatic_delta"
 		}
 	}
-	if !continued {
-		c.pool.setBaseline(key, conn, nil, 0, nil)
-	}
-
-	return frame, continued
+	x.client.pool.setDiagnostic(x.key, x.connection, d)
+	return frame
 }
 
 func (x *wsExchange) deliverEvent(ctx context.Context, deliveryEvent *Event, failure error) error {

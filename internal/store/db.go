@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,8 +23,34 @@ type Store struct {
 	db            *sql.DB
 	path          string
 	driver        string
-	usagePricing  atomic.Pointer[usagePricingProvider]
-	usageRevision atomic.Uint64
+	usagePricing          atomic.Pointer[usagePricingProvider]
+	usageRevision         atomic.Uint64
+	accountUsageRevisions sync.Map // account ID -> *atomic.Uint64
+}
+
+// AccountUsageRevision changes only when this account's retained usage changes.
+// It lets account-facing caches remain warm while unrelated accounts receive calls.
+func (s *Store) AccountUsageRevision(accountID int64) uint64 {
+	if value, ok := s.accountUsageRevisions.Load(accountID); ok {
+		return value.(*atomic.Uint64).Load()
+	}
+	return 0
+}
+
+func (s *Store) bumpAccountUsageRevision(accountID int64) {
+	if accountID <= 0 {
+		return
+	}
+	value, _ := s.accountUsageRevisions.LoadOrStore(accountID, &atomic.Uint64{})
+	value.(*atomic.Uint64).Add(1)
+}
+
+// Historical rewrites can affect any account already present in a local cache.
+func (s *Store) invalidateAccountUsageRevisions() {
+	s.accountUsageRevisions.Range(func(_, value any) bool {
+		value.(*atomic.Uint64).Add(1)
+		return true
+	})
 }
 
 // Options selects a persistence backend. DSN overrides Path for SQLite;

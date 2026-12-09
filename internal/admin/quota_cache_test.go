@@ -32,6 +32,30 @@ func requireQuotaCachePins(t *testing.T, pins *atomic.Int64, want int64) {
 	}
 }
 
+func TestQuotaViewCacheInvalidatesOnlyTheAccountThatReceivedUsage(t *testing.T) {
+	f, pins := newQuotaCacheFixture(t)
+	a, b := f.accounts[0], f.accounts[1]
+	if !quotaViewComplete(f.server.buildQuotaView(t.Context(), a)) ||
+		!quotaViewComplete(f.server.buildQuotaView(t.Context(), b)) {
+		t.Fatal("initial account views were incomplete")
+	}
+	requireQuotaCachePins(t, pins, 2)
+
+	seedAccountCost(t, f.store, accountCostSeed{accountID: a.ID, start: f.now + 10, completed: f.now + 20,
+		outcome: "cancelled", sent: "sent", cost: ptr(1000000)})
+	updated := f.server.buildQuotaView(t.Context(), a)
+	if updated.Cost == nil || updated.Cost.CostMicros == 0 {
+		t.Fatal("the changed account did not observe its new usage")
+	}
+	requireQuotaCachePins(t, pins, 3)
+
+	// A settlement for A must not evict B's independently valid quota view.
+	if !quotaViewComplete(f.server.buildQuotaView(t.Context(), b)) {
+		t.Fatal("unrelated account view became incomplete")
+	}
+	requireQuotaCachePins(t, pins, 3)
+}
+
 func TestQuotaViewCacheSharesViewsWithoutFreezingAccountState(t *testing.T) {
 	f, pins := newQuotaCacheFixture(t)
 	a := f.accounts[0]

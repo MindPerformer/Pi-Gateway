@@ -188,6 +188,7 @@ func (s *Store) FinishUsageRecord(ctx context.Context, id int64, r *UsageRecord)
 		return sql.ErrNoRows
 	}
 	s.usageRevision.Add(1)
+	s.bumpAccountUsageRevision(r.AccountID)
 	return nil
 }
 
@@ -199,6 +200,7 @@ func (s *Store) ReconcileRunningUsageRecords(ctx context.Context, olderThan int6
 	n, err := res.RowsAffected()
 	if n > 0 {
 		s.usageRevision.Add(1)
+		s.invalidateAccountUsageRevisions()
 	}
 	return n, err
 }
@@ -233,6 +235,7 @@ func (s *Store) DeleteUsageRecordsBefore(ctx context.Context, cutoff int64, batc
 		total += n
 		if n > 0 {
 			s.usageRevision.Add(1)
+			s.invalidateAccountUsageRevisions()
 		}
 		if n < int64(batch) {
 			break

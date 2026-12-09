@@ -363,10 +363,13 @@ func (x *wsExchange) finishTerminal(ctx context.Context, ready bool, responseID 
 		var baseline *wsContinuation
 		var size int64
 		// Explicit input is already a delta, not a full-history baseline.
-		if x.usePool && !x.explicit && int64(len(x.request.Body)) <= x.client.cfg.MaxBaselineBytes {
+		// An omitted/null output is unknown, not an empty response: using it
+		// would resend prior assistant items after their parent response ID.
+		output := responseItemsFromTerminal(decoded)
+		if x.usePool && !x.explicit && output != nil && int64(len(x.request.Body)) <= x.client.cfg.MaxBaselineBytes {
 			if exceptInput, input, ok := bodyExceptInput(x.request.Body); ok {
 				baseline = &wsContinuation{bodyExceptInput: exceptInput, lastInput: input,
-					lastResponseItems: responseItemsFromTerminal(decoded), lastResponseID: responseID, codexBridge: x.request.CodexBridge}
+					lastResponseItems: output, lastResponseID: responseID, codexBridge: x.request.CodexBridge}
 				size = baseline.size()
 			}
 		}

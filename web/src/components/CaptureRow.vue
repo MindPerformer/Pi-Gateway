@@ -4,6 +4,7 @@ import { RouterLink } from 'vue-router'
 import Badge from './Badge.vue'
 import { formatBytes, formatDuration, formatRelative } from '../stores/ui'
 import { useI18n } from '../i18n'
+import { isSuccessfulHttpStatus } from '../utils/httpStatus'
 
 defineProps<{
 	capture: Capture
@@ -19,7 +20,7 @@ const outcomeTone = (outcome: string) => {
 }
 
 const statusTone = (status: number) => {
-	if (status >= 200 && status < 300) return 'success'
+	if (isSuccessfulHttpStatus(status)) return 'success'
 	if (status >= 400) return 'danger'
 	return 'neutral'
 }
@@ -42,7 +43,7 @@ const statusTone = (status: number) => {
 			</div>
 		</td>
 		<td class="td">
-			<Badge :tone="statusTone(capture.status)">{{ capture.status || '—' }}</Badge>
+			<Badge :tone="statusTone(capture.status)" :title="capture.status === 101 ? t('common.httpUpgradeSucceeded') : undefined">{{ capture.status || '—' }}<span v-if="capture.status === 101" class="sr-only"> — {{ t('common.httpUpgradeSucceeded') }}</span></Badge>
 		</td>
 		<td class="td">
 			<Badge :tone="outcomeTone(capture.outcome)">{{ capture.outcome }}</Badge>

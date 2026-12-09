@@ -17,7 +17,7 @@ const bundle = await build({
 const messages = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`)
 async function checkLocale(locale) {
     const t = (key, params) => messages.translate(locale, key, params)
-    const i18n = {currentLocale: () => locale, useI18n: () => ({t})}
+    const i18n = {currentLocale: () => locale, formatDateTime: String, useI18n: () => ({t, locale: vue.ref(locale)})}
     const money = await loadTestModule('./src/api/stats-format.ts', {'../i18n': i18n})
 
     const badges = (await loadTestModule('./src/components/usage/UsageRequestBadges.vue', {vue, '../../i18n': i18n})).default
@@ -68,7 +68,80 @@ async function checkLocale(locale) {
         billing_details: {...row.billing_details, tier_source: 'default'}
     })
     assert.ok(unconfirmed.includes(t('usage.tierFallbackHint')))
+
+    await checkHttpStatusPresentation(i18n, t)
 }
+
+async function createStatusRenderers(i18n) {
+    const status = await loadTestModule('./src/utils/httpStatus.ts', {})
+    const badge = await loadTestModule('./src/components/Badge.vue', {vue})
+    const empty = {inheritAttrs: false, render: () => null}
+    const captureRow = (await loadTestModule('./src/components/CaptureRow.vue', {
+        vue, 'vue-router': {RouterLink: empty}, './Badge.vue': badge, '../i18n': i18n,
+        '../stores/ui': {formatBytes: String, formatDuration: String, formatRelative: String},
+        '../utils/httpStatus': status,
+    })).default
+    const usageTable = (await loadTestModule('./src/components/usage/UsageRecordsTable.vue', {
+        vue, 'lucide-vue-next': {ArrowRight: empty, Eye: empty, FileText: empty, Info: empty},
+        '../../i18n': i18n, '../../utils/httpStatus': status,
+        './UsageTokenCell.vue': {default: empty}, './UsageLatencyCell.vue': {default: empty},
+        './UsageCostCell.vue': {default: empty}, './UsageRequestBadges.vue': {default: empty},
+    })).default
+    const captureHTML = (code, outcome = 'ok') => renderToString(vue.createSSRApp({render: () => vue.h(captureRow, {
+        capture: {id: 1, created_at: 1, duration_ms: 1, request_bytes: 1, total_tokens: 0,
+            client_transport: 'ws', upstream_transport: 'ws', status: code, outcome},
+    })})).then(html => html.replace(/<!--.*?-->/gs, ''))
+    const usageHTML = (code, outcome = 'succeeded') => renderToString(vue.createSSRApp({render: () => vue.h(usageTable, {
+        rows: [{id: 1, started_at: 1, client_transport: 'ws', upstream_transport: 'ws', status_code: code, outcome,
+            error_code: outcome === 'failed' ? 'upstream_error' : ''}],
+    })}))
+    return {captureHTML, usageHTML}
+}
+
+function assertUpgradeAccessibility(html, code, t) {
+    if (code === 101) {
+        assert.ok(html.includes(`title="${t('common.httpUpgradeSucceeded')}"`))
+        assert.match(html, new RegExp(`class="sr-only"[^>]*> — ${t('common.httpUpgradeSucceeded')}<`))
+        return
+    }
+    assert.ok(!html.includes(t('common.httpUpgradeSucceeded')))
+}
+
+async function checkStatusCodes({captureHTML, usageHTML}, t) {
+    for (const [code, captureTone, usageTone] of [
+        [0, 'neutral', 'neutral'], [100, 'neutral', 'danger'], [101, 'success', 'success'],
+        [102, 'neutral', 'danger'], [103, 'neutral', 'danger'], [199, 'neutral', 'danger'],
+        [200, 'success', 'success'], [204, 'success', 'success'], [299, 'success', 'success'],
+        [301, 'neutral', 'warn'], [400, 'danger', 'danger'], [499, 'danger', 'danger'], [500, 'danger', 'danger'],
+    ]) {
+        const capture = await captureHTML(code)
+        const usage = await usageHTML(code)
+        assert.match(capture, new RegExp(`class="badge badge-${captureTone}"[^>]*>\\s*${code || '—'}(?:<|\\s)`))
+        assert.match(usage, new RegExp(`class="status-code status-${usageTone}"[^>]*>\\s*${code || '—'}(?:<|\\s)`))
+        assertUpgradeAccessibility(capture, code, t)
+        assertUpgradeAccessibility(usage, code, t)
+    }
+}
+
+async function checkRequestOutcomes({captureHTML, usageHTML}, t) {
+    for (const [captureOutcome, usageOutcome, tone] of [
+        ['ok', 'succeeded', 'success'], ['aborted', 'cancelled', 'warn'], ['error', 'failed', 'danger'],
+    ]) {
+        const capture = await captureHTML(101, captureOutcome)
+        const usage = await usageHTML(101, usageOutcome)
+        assert.match(capture, new RegExp(`class="badge badge-${tone}"[^>]*>${captureOutcome}<`))
+        assert.match(usage, new RegExp(`class="outcome-label outcome-${usageOutcome}"[^>]*>${t(`usage.outcome.${usageOutcome}`)}<`))
+        if (usageOutcome === 'failed') assert.ok(usage.includes('upstream_error'))
+    }
+}
+
+async function checkHttpStatusPresentation(i18n, t) {
+    const renderers = await createStatusRenderers(i18n)
+    await checkStatusCodes(renderers, t)
+    await checkRequestOutcomes(renderers, t)
+}
+
 // Each language owns its translation closure and loaded components; concurrent SSR never mutates a shared locale.
 await Promise.all(['en', 'zh-CN'].map(checkLocale))
 console.log('PASS: reasoning badge level colors, actual Fast-only badges, stored billing rates/costs, unconfirmed tiers and historical records in both languages')
+console.log('PASS: HTTP 101 upgrade status, accessible labels, unchanged non-upgrade colors and independent request outcomes in both languages')

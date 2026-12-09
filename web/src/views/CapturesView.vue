@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { api } from '../api/client'
 import type { Account, Capture } from '../api/types'
@@ -36,8 +36,12 @@ const displayCaptures = computed(() => captures.value.map(capture => capture.acc
 	? { ...capture, account_name: t('capture.unassigned') } : capture))
 
 let searchTimer: number | undefined
+let generation = 0
+let disposed = false
 
 async function load() {
+	if (disposed) { return }
+	const run = ++generation
 	loading.value = true
 	try {
 		const result = await api.listCaptures({
@@ -48,19 +52,29 @@ async function load() {
 			limit: filters.value.limit,
 			offset: filters.value.offset,
 		})
+		if (run !== generation) { return }
 		captures.value = result.captures ?? []
 		total.value = result.total ?? 0
 	} catch (err) {
-		toast.error(err instanceof Error ? err.message : 'failed to load transfers')
+		if (run === generation) { toast.error(err instanceof Error ? err.message : 'failed to load transfers') }
 	} finally {
-		loading.value = false
+		if (run === generation) { loading.value = false }
 	}
 }
 
-onMounted(async () => {
+async function loadAccounts() {
 	const accountResult = await api.listAccounts().catch(() => ({ accounts: [] as Account[] }))
-	accounts.value = accountResult.accounts ?? []
-	await load()
+	if (!disposed) { accounts.value = accountResult.accounts ?? [] }
+}
+
+onMounted(() => {
+	void load()
+	void loadAccounts()
+})
+onBeforeUnmount(() => {
+	disposed = true
+	generation++
+	if (searchTimer !== undefined) { window.clearTimeout(searchTimer) }
 })
 
 watch(

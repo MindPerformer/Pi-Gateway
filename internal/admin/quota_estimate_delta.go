@@ -37,7 +37,7 @@ func (s *Server) tryQuotaSpend(ctx context.Context, accountID int64, window quot
 		cost.UnavailableReason = "credits"
 		return
 	}
-	points, err := s.store.QuotaReadings(ctx, accountID, window.LimitID, window.Role, asOf-quotaSpendHistory, asOf)
+	points, err := s.quotaReadings(ctx, accountID, window.LimitID, window.Role, asOf-quotaSpendHistory, asOf)
 	if err != nil {
 		cost.UnavailableReason = "query_failed"
 		return
@@ -55,28 +55,12 @@ func (s *Server) tryQuotaSpend(ctx context.Context, accountID int64, window quot
 	if quotaSpendReadingsWhy(points) != "" {
 		return
 	}
-	snapshot := s.quotaPriceSnapshot()
 	var calls []quotaSpendCall
 	var consumed []quotaConsumedCall
-	usage, err := s.store.AccountQuotaUsage(ctx, accountID, store.UsageRange{Start: points[0].At, End: asOf}, asOf,
-		func(record store.UsageRecord) (int64, int64, bool) {
-			consumed = append(consumed, quotaConsumedCall{at: record.StartedAt, answered: record.StatusCode < 400})
-			amount, base, ok := quotaRecordPrice(snapshot, record)
-			var tokens int64
-			if record.InputTokens != nil {
-				tokens = *record.InputTokens
-				if record.CachedTokens != nil {
-					tokens -= *record.CachedTokens
-				}
-				if record.CacheWriteTokens != nil {
-					tokens -= *record.CacheWriteTokens
-				}
-			}
-			if record.OutputTokens != nil {
-				tokens += *record.OutputTokens
-			}
-			calls = append(calls, quotaSpendCall{at: record.StartedAt, tokens: max(0, tokens), cost: float64(amount) / 1e6, base: float64(base) / 1e6, priced: ok})
-			return amount, base, ok
+	usage, err := s.quotaUsage(ctx, accountID, store.UsageRange{Start: points[0].At, End: asOf}, asOf,
+		func(call store.QuotaUsageCall) {
+			consumed = append(consumed, quotaConsumedCall{at: call.At, answered: call.StatusCode < 400})
+			calls = append(calls, quotaSpendCall{at: call.At, tokens: call.Tokens, cost: float64(call.CostMicros) / 1e6, base: float64(call.BaseCostMicros) / 1e6, priced: call.Priced})
 		})
 	if err != nil {
 		cost.UnavailableReason = "query_failed"

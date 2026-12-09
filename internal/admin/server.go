@@ -44,6 +44,7 @@ type Server struct {
 	pricingImportBudget float64
 	pricingImportRefill time.Time
 	logger              *slog.Logger
+	quotaViews          quotaViewCache
 
 	mu sync.Mutex
 	// generatedPassword is surfaced once at startup when no password was configured.

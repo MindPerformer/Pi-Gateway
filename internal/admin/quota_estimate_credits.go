@@ -34,13 +34,13 @@ func (s *Server) quotaPaidAfterExhaustion(ctx context.Context, accountID int64, 
 		if current.LimitID != "codex" || math.IsNaN(current.UsedPercent) || math.IsInf(current.UsedPercent, 0) {
 			continue
 		}
-		points, err := s.store.QuotaReadings(ctx, accountID, current.LimitID, current.Role, asOf-quotaSpendHistory, asOf)
+		points, err := s.quotaReadings(ctx, accountID, current.LimitID, current.Role, asOf-quotaSpendHistory, asOf)
 		if err != nil {
 			return false, err
 		}
 		// A saved whole is also a known reading. This covers installations
 		// upgraded with a prior estimate but no quota-reading history yet.
-		previous, err := s.store.GetQuotaEstimate(ctx, accountID, current.LimitID, current.Role)
+		previous, err := s.quotaEstimate(ctx, accountID, current.LimitID, current.Role)
 		if err != nil {
 			return false, err
 		}

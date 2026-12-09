@@ -23,10 +23,16 @@ type usagePricingProvider struct {
 func (s *Store) SetUsagePricing(pin func(context.Context) (UsagePriceFunc, error)) {
 	if pin == nil {
 		s.usagePricing.Store(nil)
+		s.usageRevision.Add(1)
 		return
 	}
 	s.usagePricing.Store(&usagePricingProvider{pin: pin})
+	s.usageRevision.Add(1)
 }
+
+// UsageRevision invalidates local display caches when retained consumption or
+// pricing settings change. Cross-process writes still require bounded cache TTLs.
+func (s *Store) UsageRevision() uint64 { return s.usageRevision.Load() }
 
 func (s *Store) currentUsagePricing(ctx context.Context) (UsagePriceFunc, error) {
 	if p := s.usagePricing.Load(); p != nil {
@@ -92,22 +98,25 @@ func (s *Store) accountCurrentUsageCost(ctx context.Context, accountID int64, in
 	}
 	var result UsageCost
 	err := s.walkUsageValuations(ctx, where, args, func(r UsageRecord) {
-		v := price(r)
-		if v.CostMicros == nil {
-			result.UnpricedRequests++
-			return
-		}
-		result.PricedRequests++
-		result.CostMicros += *v.CostMicros
-		if v.BaseCostMicros != nil {
-			result.BaseCostMicros += *v.BaseCostMicros
-		}
-		if r.CostMicros == nil || *r.CostMicros != *v.CostMicros {
-			result.RepricedRequests++
-			result.RepricedMicros += *v.CostMicros
-		}
+		result.addValuation(r, price(r))
 	})
 	return &result, err
+}
+
+func (result *UsageCost) addValuation(r UsageRecord, v UsageValuation) {
+	if v.CostMicros == nil {
+		result.UnpricedRequests++
+		return
+	}
+	result.PricedRequests++
+	result.CostMicros += *v.CostMicros
+	if v.BaseCostMicros != nil {
+		result.BaseCostMicros += *v.BaseCostMicros
+	}
+	if r.CostMicros == nil || *r.CostMicros != *v.CostMicros {
+		result.RepricedRequests++
+		result.RepricedMicros += *v.CostMicros
+	}
 }
 
 // currentUsageTotals leaves SQL's token/latency statistics untouched and

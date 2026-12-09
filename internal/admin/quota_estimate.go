@@ -54,12 +54,10 @@ func (s *Server) buildQuotaWindowCostForReport(ctx context.Context, accountID in
 		cost.UnavailableReason = "missing_snapshot"
 		return cost
 	}
-	snapshot := s.quotaPriceSnapshot()
 	var calls []quotaConsumedCall
-	usage, err := s.store.AccountQuotaUsage(ctx, accountID, store.UsageRange{Start: cost.StartAt, End: asOf}, asOf,
-		func(record store.UsageRecord) (int64, int64, bool) {
-			calls = append(calls, quotaConsumedCall{at: record.StartedAt, answered: record.StatusCode < 400})
-			return quotaRecordPrice(snapshot, record)
+	usage, err := s.quotaUsage(ctx, accountID, store.UsageRange{Start: cost.StartAt, End: asOf}, asOf,
+		func(call store.QuotaUsageCall) {
+			calls = append(calls, quotaConsumedCall{at: call.At, answered: call.StatusCode < 400})
 		})
 	if err != nil {
 		cost.UnavailableReason = "query_failed"
@@ -102,9 +100,7 @@ func (s *Server) buildQuotaWindowCostForReport(ctx context.Context, accountID in
 			if len(expectedRefresh) > 0 {
 				estimate.ExpectedRefreshToken = expectedRefresh[0]
 			}
-			if saveErr := s.store.SaveQuotaEstimate(ctx, estimate); saveErr != nil && s.logger != nil {
-				s.logger.Warn("saving quota estimate", "account_id", accountID, "error", saveErr)
-			}
+			s.persistQuotaEstimate(ctx, estimate)
 		}
 	}
 	if cost.UnavailableReason == "low_usage" || cost.UnavailableReason == "no_usage" {
@@ -129,7 +125,7 @@ func setQuotaEstimate(cost *quotaWindowCost, used, total, base float64) {
 // accumulated enough usage. A different reset distinguishes it from an earlier
 // reading in the same window, including small clock jitter from the provider.
 func (s *Server) carryQuotaEstimate(ctx context.Context, accountID int64, window quota.Window, cost *quotaWindowCost) {
-	previous, err := s.store.GetQuotaEstimate(ctx, accountID, window.LimitID, window.Role)
+	previous, err := s.quotaEstimate(ctx, accountID, window.LimitID, window.Role)
 	if err != nil {
 		cost.UnavailableReason = "query_failed"
 		return

@@ -115,7 +115,11 @@ func (s *Store) SaveSettings(ctx context.Context, in *Settings) error {
 		"pricing_overrides_json":           in.PricingOverridesJSON,
 	}
 	now := NowMS()
-	return s.withTransactionBeginContext(ctx, "store: begin settings tx", func(tx *storeTx) error { return tx.saveSettings(ctx, pairs, now) })
+	err = s.withTransactionBeginContext(ctx, "store: begin settings tx", func(tx *storeTx) error { return tx.saveSettings(ctx, pairs, now) })
+	if err == nil {
+		s.usageRevision.Add(1)
+	}
+	return err
 }
 
 // GetSecret reads an internal (non-user-facing) settings value.

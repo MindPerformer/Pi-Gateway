@@ -120,6 +120,9 @@ func (s *AccountUsageSnapshot) QuotaUsage(interval UsageRange, settledBefore int
 	if interval.End != 0 {
 		hi = sort.Search(len(s.calls), func(i int) bool { return s.calls[i].At >= interval.End })
 	}
+	if hi < lo {
+		hi = lo
+	}
 	for _, c := range s.calls[lo:hi] {
 		if settledBefore > 0 && c.CompletedAt > settledBefore {
 			continue

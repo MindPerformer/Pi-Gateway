@@ -425,7 +425,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
  created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
-` + PricingSchemaSQL + UsageRepricingSchemaSQL + QuotaEstimateSchemaSQL + QuotaSpendSchemaSQL
+` + PricingSchemaSQL + UsageRepricingSchemaSQL + QuotaEstimateSchemaSQL + QuotaSpendSchemaSQL + providerAccountsSchemaDDL + providerRulesSchemaDDL
 
 // migrate retries transient SQLite setup contention between starting processes.
 func (s *Store) migrate() error {
@@ -516,6 +516,7 @@ func additiveColumns() map[string]map[string]string {
 			"weekly_limit_usd":    realZeroColumn,
 		},
 		"captures": {
+			"provider":              "TEXT NOT NULL DEFAULT 'chatgpt'",
 			"rule_traces":           textArrayColumn,
 			"rules_version":         integerZeroColumn,
 			"rules_trace_truncated": integerZeroColumn,
@@ -525,6 +526,7 @@ func additiveColumns() map[string]map[string]string {
 		"account_model_catalog": {"source_catalogs_json": "TEXT NOT NULL DEFAULT '{}'"},
 		"account_groups":        {"disabled_models": textArrayColumn, "switch_on_429": "TEXT NOT NULL DEFAULT 'inherit'"},
 		"accounts": {
+			"provider":             "TEXT NOT NULL DEFAULT 'chatgpt'",
 			"cooldown_429_seconds": "INTEGER NOT NULL DEFAULT -1",
 			"disabled_models":      textArrayColumn,
 			"supplemental_models":  textArrayColumn,

@@ -32,7 +32,26 @@ func (s *Server) handleResponsesHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	p, apiErr := s.prepare(ctx, r, rawBody, "sse")
+	var decoded map[string]any
+	if len(s.providers) > 0 {
+		if body, decodeErr := decodeClientBody(rawBody); decodeErr == nil {
+			decoded = body
+			if ruleErr := s.applyCommonProviderRules(r, body); ruleErr != nil {
+				writeError(w, ruleErr)
+				return
+			}
+			provider, model, routeErr := s.providerRoute(body)
+			if routeErr != nil {
+				writeError(w, routeErr)
+				return
+			}
+			if provider != nil {
+				provider.serveHTTP(s, w, r, body, rawBody, model)
+				return
+			}
+		}
+	}
+	p, apiErr := s.prepare(ctx, r, rawBody, "sse", decoded)
 	if apiErr != nil {
 		if p != nil {
 			writeError(captureJSONResponse(w, p.Recorder, "error"), apiErr)

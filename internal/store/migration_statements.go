@@ -16,6 +16,7 @@ var additiveMigrationStatements = map[string]map[string]additiveMigrationSQL{
 		"source_catalogs_json": {sqlite: `ALTER TABLE account_model_catalog ADD COLUMN source_catalogs_json TEXT NOT NULL DEFAULT '{}'`, postgres: `ALTER TABLE account_model_catalog ADD COLUMN IF NOT EXISTS source_catalogs_json TEXT NOT NULL DEFAULT '{}'`},
 	},
 	"accounts": {
+		"provider":             {sqlite: `ALTER TABLE accounts ADD COLUMN provider TEXT NOT NULL DEFAULT 'chatgpt'`, postgres: `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'chatgpt'`},
 		"codex_access_token":   {sqlite: `ALTER TABLE accounts ADD COLUMN codex_access_token TEXT NOT NULL DEFAULT ''`, postgres: `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS codex_access_token TEXT NOT NULL DEFAULT ''`},
 		"codex_account_id":     {sqlite: `ALTER TABLE accounts ADD COLUMN codex_account_id TEXT NOT NULL DEFAULT ''`, postgres: `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS codex_account_id TEXT NOT NULL DEFAULT ''`},
 		"codex_expires_at":     {sqlite: `ALTER TABLE accounts ADD COLUMN codex_expires_at INTEGER NOT NULL DEFAULT 0`, postgres: `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS codex_expires_at BIGINT NOT NULL DEFAULT 0`},
@@ -45,6 +46,7 @@ var additiveMigrationStatements = map[string]map[string]additiveMigrationSQL{
 		"weekly_limit_usd":    {sqlite: `ALTER TABLE api_keys ADD COLUMN weekly_limit_usd REAL NOT NULL DEFAULT 0`, postgres: `ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS weekly_limit_usd DOUBLE PRECISION NOT NULL DEFAULT 0`},
 	},
 	"captures": {
+		"provider":              {sqlite: `ALTER TABLE captures ADD COLUMN provider TEXT NOT NULL DEFAULT 'chatgpt'`, postgres: `ALTER TABLE captures ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'chatgpt'`},
 		"rule_traces":           {sqlite: `ALTER TABLE captures ADD COLUMN rule_traces TEXT NOT NULL DEFAULT '[]'`, postgres: `ALTER TABLE captures ADD COLUMN IF NOT EXISTS rule_traces TEXT NOT NULL DEFAULT '[]'`},
 		"rules_trace_omitted":   {sqlite: `ALTER TABLE captures ADD COLUMN rules_trace_omitted INTEGER NOT NULL DEFAULT 0`, postgres: `ALTER TABLE captures ADD COLUMN IF NOT EXISTS rules_trace_omitted BIGINT NOT NULL DEFAULT 0`},
 		"rules_trace_truncated": {sqlite: `ALTER TABLE captures ADD COLUMN rules_trace_truncated INTEGER NOT NULL DEFAULT 0`, postgres: `ALTER TABLE captures ADD COLUMN IF NOT EXISTS rules_trace_truncated BIGINT NOT NULL DEFAULT 0`},

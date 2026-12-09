@@ -28,5 +28,10 @@ export default function setup() {
     const defaultsPath = join(directory, 'defaults.json')
     writeFileSync(defaultsPath, JSON.stringify(JSON.parse(defaultsLine.slice('RULES_DEFAULTS_JSON='.length))))
     process.env.RULES_E2E_DEFAULTS = defaultsPath
+    const scopesLine = exported.stdout.split(/\r?\n/).find(value => value.startsWith('RULES_SCOPES_JSON='))
+    if (!scopesLine) throw new Error('TestExportCatalog did not emit RULES_SCOPES_JSON')
+    const scopesPath = join(directory, 'scopes.json')
+    writeFileSync(scopesPath, scopesLine.slice('RULES_SCOPES_JSON='.length))
+    process.env.RULES_E2E_SCOPES = scopesPath
     return () => rmSync(directory, {recursive: true, force: true})
 }

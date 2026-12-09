@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import {useId, computed, onBeforeUnmount, ref, shallowRef, watch} from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api, ApiError } from '../../api/client'
+import { api, ApiError, rulesFor } from '../../api/client'
+import type {AccountProvider} from '../../api/providers'
 import type { Account, Capture, CaptureFrame, CaptureRuleTrace } from '../../api/types'
 import type { Rule, RuleSchema } from '../../api/rules'
 import type { CaptureSimulationResponse, RuleCanvasDiagnostics, RuleDebugFocus, RuleConditionTrace } from '../../api/ruleSimulation'
@@ -17,7 +18,7 @@ import { simulationChanges, simulationSnapshots, samplePreview, recordedRuleEven
 import { useRuleDebugLocale, type RuleDebugText } from './ruleDebugLocale'
 
 const formId = useId()
-const props = defineProps<{ rule: Rule; schema: RuleSchema; disabled?: boolean }>()
+const props = defineProps<{ provider?: AccountProvider; rule: Rule; schema: RuleSchema; disabled?: boolean }>()
 const emit = defineEmits<{
     diagnostics: [value: RuleCanvasDiagnostics | null]
     focus: [value: RuleDebugFocus]
@@ -182,7 +183,7 @@ function openCaptureList() {
     void loadCaptures(0)
     if (!accountsLoaded) {
         accountsLoaded = true
-        void api.listAccounts().then(response => { if (!disposed) { accounts.value = response.accounts ?? [] } }).catch(() => { accountsLoaded = false })
+        void api.listAccounts(props.provider).then(response => { if (!disposed) { accounts.value = response.accounts ?? [] } }).catch(() => { accountsLoaded = false })
     }
 }
 async function selectCapture(id: number) {
@@ -233,7 +234,7 @@ async function simulate(nextBatch = false) {
     clearError()
     const isBatch = phase.value === 'response_event' && batch.value
     try {
-        const response = await api.simulateCapture({capture_id: selectedCapture.value!.id, rule: props.rule, phase: phase.value,
+        const response = await rulesFor(props.provider).simulateCapture({capture_id: selectedCapture.value!.id, rule: props.rule, phase: phase.value,
             scope: scope.value, enable_draft: enableDraft.value, frame_seq: simulationFrame(isBatch),
             batch: isBatch, limit: isBatch ? 50 : undefined,
             after_seq: previous?.next_after_seq, expected_version: previous?.rules_version, batch_token: previous?.batch_token,

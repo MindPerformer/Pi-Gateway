@@ -32,6 +32,11 @@ func (s *Service) UsagePricing(ctx context.Context) (store.UsagePriceFunc, error
 	}
 	var rules sync.Map
 	return func(r store.UsageRecord) store.UsageValuation {
+		// Subscription allowance is not API spend, even if the same bare
+		// model ID has a configured developer API price.
+		if r.RequestKind == store.RequestKindGeminiSubscription {
+			return store.UsageValuation{PriceVersion: r.PriceVersion, CostSource: "google_ai_ultra_plan", Explain: func() string { return r.BillingDetails }}
+		}
 		tier, source := pricing.BilledTierFromDetails(r.RequestedServiceTier, r.ServiceTier, r.BillingDetails)
 		at := time.UnixMilli(r.StartedAt)
 		input, cached, write, output := count(r.InputTokens), count(r.CachedTokens), count(r.CacheWriteTokens), count(r.OutputTokens)

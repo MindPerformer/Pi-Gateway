@@ -62,7 +62,7 @@ type overviewUpstream struct {
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	accounts, err := s.store.ListAccounts(ctx)
+	accounts, err := s.store.ListProviderAccounts(ctx, "all")
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -85,6 +85,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 				accts.Expiring = append(accts.Expiring, map[string]any{
 					"id":         a.ID,
 					"name":       a.Name,
+					"provider":   a.Provider,
 					"expires_at": a.ExpiresAt,
 					"status":     a.Status,
 				})

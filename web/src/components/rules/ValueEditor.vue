@@ -11,6 +11,7 @@ const props = defineProps({modelValue: {type: null as unknown as PropType<JsonVa
 const emit = defineEmits<{ 'update:modelValue': [value: JsonValue] }>()
 const { t, locale } = useI18n()
 const schema = computed(() => props.schema)
+function supports(mode: string) { return !schema.value?.value_expressions || schema.value.value_expressions.some(cap => cap.id === mode) }
 const reference = computed(() => {
   const value = props.modelValue
   return value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 1 && '$ref' in value ? (value as { $ref: Record<string, JsonValue> }).$ref : null
@@ -64,9 +65,9 @@ const sources = computed(() => schema.value?.sources ?? ['current', 'client', 'c
       <label :for="idPrefix" class="text-[11px] text-[color:var(--color-ink-muted)]">{{ t('rules.valueKind') }}</label>
       <select :id="idPrefix" class="input !w-auto !py-1 text-[12px]" :aria-label="t('rules.valueKind')" :value="mode" @change="modeChange(($event.target as HTMLSelectElement).value)">
         <option value="literal">{{ t('rules.literal') }}</option>
-        <option v-if="allowReference" value="reference">{{ t('rules.reference') }}</option>
-        <option value="computed">{{ locale==='zh-CN'?'计算表达式':'Computed expression' }}</option>
-        <option value="escape">{{ t('rules.literal') }} ($literal)</option>
+        <option v-if="allowReference && supports('reference')" value="reference">{{ t('rules.reference') }}</option>
+        <option v-if="supports('computed')" value="computed">{{ locale==='zh-CN'?'计算表达式':'Computed expression' }}</option>
+        <option v-if="supports('literal_escape')" value="escape">{{ t('rules.literal') }} ($literal)</option>
       </select>
     </div>
     <div v-if="mode==='computed' && computedValue" class="space-y-2">

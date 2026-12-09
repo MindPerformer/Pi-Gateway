@@ -149,6 +149,7 @@ func TestRulesSQLitePublication(t *testing.T) {
 	}
 	defer second.Close()
 	exerciseRulePublication(t, first, second)
+	exerciseProviderRulePublication(t, first, second)
 }
 
 func TestRulesFullSnapshotBeyondManagementPage(t *testing.T) {
@@ -356,6 +357,7 @@ func TestRulesPostgresPublicationAndUpgrade(t *testing.T) {
 	}
 	defer second.Close()
 	exerciseRulePublication(t, first, second)
+	exerciseProviderRulePublication(t, first, second)
 }
 
 // verifyExerciseRulePublication exercises one isolated test phase with the original shared state.

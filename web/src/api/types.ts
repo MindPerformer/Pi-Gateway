@@ -1,6 +1,8 @@
 // Types mirroring the Go API payloads.
 
 export interface Account {
+    provider?: import('./providers').AccountProvider
+    authMode?: 'ai_ultra' | 'chatgpt'
     /** False for an imported Codex credential awaiting ChatGPT authorization. */
     has_chatgpt_credential?: boolean
     id: number

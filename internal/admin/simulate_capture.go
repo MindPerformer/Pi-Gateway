@@ -64,6 +64,9 @@ type simulationSample struct {
 }
 
 func (s *Server) handleSimulateCapture(w http.ResponseWriter, r *http.Request) {
+	if !s.chatGPTRulesOnly(w, r) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	var req captureSimulationRequest
@@ -450,6 +453,10 @@ func (s *Server) loadSimulationCapture(w http.ResponseWriter, ctx context.Contex
 	}
 	if c == nil {
 		captureSimulationError(w, 404, captureIDFieldPath, "capture was not found or has been cleaned up", "capture_not_found")
+		return nil, false
+	}
+	if c.Provider != rules.ScopeChatGPT {
+		captureSimulationError(w, 422, captureIDFieldPath, "capture is not a ChatGPT rule checkpoint; use native provider simulation", "provider_mismatch")
 		return nil, false
 	}
 	if c.Outcome == store.OutcomePending || c.Outcome == "" {

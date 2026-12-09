@@ -1,3 +1,4 @@
+import type {RuleProvider} from '../api/providers'
 import {cloneJson} from './cloneJson'
 import type {Rule, RuleAction, RuleCondition, RuleFieldError, RuleSchema, JsonValue} from '../api/rules'
 import {editorId} from './editorId'
@@ -351,10 +352,15 @@ function layoutStorage(): Storage | undefined {
     }
 }
 
-export function restoreGraphLayout(graph: RuleGraph): RuleGraph {
+function scopedLayoutKey(id: string, provider?: RuleProvider) {
+    // Keep existing ChatGPT layout keys; IDs in other namespaces may be identical.
+    const scope = provider && provider !== 'chatgpt' ? `${provider}/` : ''
+    return `${layoutStoragePrefix}${scope}${encodeURIComponent(id)}`
+}
+export function restoreGraphLayout(graph: RuleGraph, provider?: RuleProvider): RuleGraph {
     const ruleId = (graph.nodes.find(node => node.kind === 'rule')?.data as Rule | undefined)?.id
     if (!ruleId) return graph
-    const key = `${layoutStoragePrefix}${encodeURIComponent(ruleId)}`
+    const key = scopedLayoutKey(ruleId, provider)
     let layout = memoryLayouts.get(key)
     try {
         const raw = layoutStorage()?.getItem(key)
@@ -368,11 +374,11 @@ export function restoreGraphLayout(graph: RuleGraph): RuleGraph {
     }
 }
 
-export function persistGraphLayout(graph: RuleGraph): void {
+export function persistGraphLayout(graph: RuleGraph, provider?: RuleProvider): void {
     const ruleId = (graph.nodes.find(node => node.kind === 'rule')?.data as Rule | undefined)?.id
     if (!ruleId) return
     try {
-        const key = `${layoutStoragePrefix}${encodeURIComponent(ruleId)}`, layout = graphLayoutSnapshot(graph)
+        const key = scopedLayoutKey(ruleId, provider), layout = graphLayoutSnapshot(graph)
         memoryLayouts.delete(key);
         memoryLayouts.set(key, layout)
         if (memoryLayouts.size > 50) memoryLayouts.delete(memoryLayouts.keys().next().value!)

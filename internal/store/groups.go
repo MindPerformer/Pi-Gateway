@@ -175,16 +175,31 @@ func replaceGroupAccounts(ctx context.Context, tx *storeTx, groupID int64, ids [
 }
 
 func (s *Store) EligibleAccountsForKey(ctx context.Context, key *APIKey) ([]*Account, error) {
+	return s.EligibleProviderAccounts(ctx, ChatGPTProvider, "", key)
+}
+
+// EligibleProviderAccounts applies the same shared/unbound and group-bound key
+// semantics to every account type. A Gemini token is bound to one client ID.
+func (s *Store) EligibleProviderAccounts(ctx context.Context, provider, clientID string, key *APIKey) ([]*Account, error) {
 	var keyID int64
 	if key != nil {
 		keyID = key.ID
 	}
-	rows, err := s.QueryContext(ctx, `SELECT `+accountColumns+` FROM accounts WHERE enabled=1 AND (
+	if provider != ChatGPTProvider && provider != GeminiProvider {
+		return nil, ErrAccountProvider
+	}
+	query := `SELECT ` + accountColumns + ` FROM accounts WHERE provider=? AND enabled=1`
+	args := []any{provider}
+	if provider == GeminiProvider {
+		query += ` AND EXISTS (SELECT 1 FROM provider_account_credentials pc WHERE pc.account_row_id=accounts.id AND pc.client_id=?)`
+		args = append(args, clientID)
+	}
+	rows, err := s.QueryContext(ctx, query+` AND (
   NOT EXISTS(SELECT 1 FROM api_key_groups WHERE api_key_id=?) OR
   NOT EXISTS(SELECT 1 FROM account_group_accounts WHERE account_id=accounts.id) OR
   EXISTS(SELECT 1 FROM account_group_accounts ga JOIN account_groups g ON g.id=ga.group_id
    JOIN api_key_groups kg ON kg.group_id=g.id WHERE kg.api_key_id=? AND g.enabled=1 AND ga.account_id=accounts.id)
- ) ORDER BY id`, keyID, keyID)
+ ) ORDER BY id`, append(args, keyID, keyID)...)
 	if err != nil {
 		return nil, err
 	}

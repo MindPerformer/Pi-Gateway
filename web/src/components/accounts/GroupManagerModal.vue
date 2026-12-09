@@ -8,6 +8,7 @@ import { useToastStore } from '../../stores/ui'
 import Modal from '../Modal.vue'
 import Badge from '../Badge.vue'
 import Toggle from '../Toggle.vue'
+import GroupGeminiModels from '../providers/GroupGeminiModels.vue'
 import ModelRestrictionSelector from './ModelRestrictionSelector.vue'
 import { useAccountControls } from './accountControlsLocale'
 
@@ -25,6 +26,15 @@ const notes = ref('')
 const enabled = ref(true)
 const members = ref<number[]>([])
 const disabledModels = ref<string[]>([])
+const geminiModels = ref<string[]>([])
+const geminiSources = computed(() => sources.value.some(a => a.provider === 'gemini'))
+const chatSources = computed(() => sources.value.filter(a => a.provider !== 'gemini'))
+// The shared editor saves one complete array. Each chooser edits its own slice
+// without ever replacing the other provider's existing restrictions.
+const chatRestrictions = computed({
+    get: () => disabledModels.value.filter(id => !geminiSources.value || !geminiModels.value.includes(id)),
+    set: (ids: string[]) => { disabledModels.value = [...new Set([...ids, ...disabledModels.value.filter(id => geminiSources.value && geminiModels.value.includes(id))])] },
+})
 const search = ref('')
 const formError = ref('')
 const saving = ref(false)
@@ -122,8 +132,9 @@ function close() { if (!saving.value && !deleteBusy.value) { emit('close') } }
 				<div><label class="label" for="group-notes">{{ c('groupNotes') }}</label><textarea id="group-notes" v-model="notes" class="input" rows="2" maxlength="2000" :disabled="saving" /></div>
 				<div><label class="label" for="group-switch-429">{{ t('retry429.switch') }}</label><select id="group-switch-429" v-model="switchOn429" class="input" :disabled="saving"><option value="inherit">{{ t('retry429.inherit') }}</option><option value="enabled">{{ c('enabled') }}</option><option value="disabled">{{ c('disabled') }}</option></select><p class="group-hint">{{ t('retry429.groupHint') }}</p></div>
  <Toggle v-model="enabled" :label="c('enabled')" :disabled="saving" />
-				<fieldset class="members-field" :disabled="saving"><legend><Users :size="15" />{{ c('members') }} · {{ members.length }}</legend><label class="search-field"><Search :size="16" aria-hidden="true" /><input v-model="search" class="input" :placeholder="c('memberSearch')" :aria-label="c('memberSearch')" /></label><div class="members-list"><label v-for="account in visibleAccounts" :key="account.id" class="member-choice"><input type="checkbox" :checked="members.includes(account.id)" @change="setMember(account.id, ($event.target as HTMLInputElement).checked)" /><span><strong>{{ accountName(account) }}</strong><small v-if="account.email && account.email !== account.name">{{ account.email }}</small><small v-if="!account.enabled">{{ c('disabled') }}</small></span></label><p v-if="!visibleAccounts.length" class="group-hint">{{ c('noMatches') }}</p></div><p v-if="!members.length" class="group-hint">{{ c('noMembers') }}</p></fieldset>
-				<ModelRestrictionSelector :key="editingId ?? 'new'" v-model="disabledModels" :sources="sources" group-mode :disabled="saving" />
+				<fieldset class="members-field" :disabled="saving"><legend><Users :size="15" />{{ c('members') }} · {{ members.length }}</legend><label class="search-field"><Search :size="16" aria-hidden="true" /><input v-model="search" class="input" :placeholder="c('memberSearch')" :aria-label="c('memberSearch')" /></label><div class="members-list"><label v-for="account in visibleAccounts" :key="account.id" class="member-choice"><input type="checkbox" :checked="members.includes(account.id)" @change="setMember(account.id, ($event.target as HTMLInputElement).checked)" /><span><strong>{{ accountName(account) }}</strong><small>{{ t(account.provider === 'gemini' ? 'providers.gemini' : 'providers.chatgpt') }}</small><small v-if="account.email && account.email !== account.name">{{ account.email }}</small><small v-if="!account.enabled">{{ c('disabled') }}</small></span></label><p v-if="!visibleAccounts.length" class="group-hint">{{ c('noMatches') }}</p></div><p v-if="!members.length" class="group-hint">{{ c('noMembers') }}</p></fieldset>
+				<ModelRestrictionSelector v-if="chatSources.length || !geminiSources" :key="editingId ?? 'new'" v-model="chatRestrictions" :sources="chatSources" group-mode :disabled="saving" />
+                <GroupGeminiModels v-if="geminiSources" v-model="disabledModels" :disabled="saving" @catalog="geminiModels = $event" />
 				<p class="group-hint">{{ c('saveFirst') }}</p>
 				<div class="editor-actions"><button type="button" class="btn" :disabled="saving" @click="editing = false; formError = ''">{{ c('cancel') }}</button><button type="submit" class="btn btn-primary" :disabled="saving">{{ saving ? c('saving') : c('save') }}</button></div>
 			</form>

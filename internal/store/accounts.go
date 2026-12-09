@@ -24,6 +24,7 @@ var ErrCodexCredentialChanged = errors.New("store: Codex credential changed")
 
 // Account is a ChatGPT subscription account plus its OAuth credentials.
 type Account struct {
+	Provider      string `json:"provider"`
 	ID            int64  `json:"id"`
 	Name          string `json:"name"`
 	Email         string `json:"email"`
@@ -94,7 +95,7 @@ func (a *Account) CodexLinked() bool {
 	return a != nil && strings.TrimSpace(a.CodexRefreshToken) != ""
 }
 
-const accountColumns = `id, name, email, account_id, plan_type, access_token, refresh_token, id_token,
+const accountColumns = `provider, id, name, email, account_id, plan_type, access_token, refresh_token, id_token,
 	expires_at, enabled, weight, concurrency, proxy_url, status, last_error, last_refresh_at,
 	last_used_at, request_count, error_count, quota_json, quota_updated_at, quota_error,
 	proxy_id, oauth_client_id, upstream_protocol,
@@ -111,7 +112,7 @@ func scanAccount(row interface{ Scan(...any) error }) (*Account, error) {
 	var a Account
 	var enabled int
 	var modelsJSON, supplementalJSON, groupIDsJSON, inheritedJSON string
-	err := row.Scan(&a.ID, &a.Name, &a.Email, &a.AccountID, &a.PlanType, &a.AccessToken, &a.RefreshToken,
+	err := row.Scan(&a.Provider, &a.ID, &a.Name, &a.Email, &a.AccountID, &a.PlanType, &a.AccessToken, &a.RefreshToken,
 		&a.IDToken, &a.ExpiresAt, &enabled, &a.Weight, &a.Concurrency, &a.ProxyURL, &a.Status,
 		&a.LastError, &a.LastRefreshAt, &a.LastUsedAt, &a.RequestCount, &a.ErrorCount,
 		&a.QuotaJSON, &a.QuotaUpdatedAt, &a.QuotaError,
@@ -146,6 +147,10 @@ func (s *Store) CreateAccount(ctx context.Context, a *Account, cooldownOverride 
 	if a == nil {
 		return errors.New("store: nil account")
 	}
+	if a.Provider != "" && a.Provider != ChatGPTProvider {
+		return ErrAccountProvider
+	}
+	a.Provider = ChatGPTProvider
 	models, err := NormalizeDisabledModels(a.DisabledModels)
 	if err != nil {
 		return err
@@ -178,7 +183,7 @@ func (s *Store) UpdateAccount(ctx context.Context, a *Account) error {
 		name=?, email=?, account_id=?, plan_type=?, access_token=?, refresh_token=?, id_token=?,
 		expires_at=?, enabled=?, weight=?, concurrency=?, proxy_url=?, status=?, last_error=?, updated_at=?,
 		oauth_client_id=?, upstream_protocol=?
-		WHERE id=?`,
+		WHERE id=? AND provider='chatgpt'`,
 		a.AccessToken, a.ExpiresAt, a.Name, a.Email, a.AccountID, a.PlanType, a.AccessToken, a.RefreshToken, a.IDToken,
 		a.ExpiresAt, boolToInt(a.Enabled), a.Weight, a.Concurrency, a.ProxyURL, a.Status, a.LastError,
 		a.UpdatedAt, a.OAuthClientID, a.UpstreamProtocol, a.ID)
@@ -213,7 +218,7 @@ func (s *Store) UpdateAccountManagementFields(ctx context.Context, id int64, fie
 		query += `, proxy_url=?, proxy_id=?`
 		args = append(args, proxyURL, proxyIDs[0])
 	}
-	query += ` WHERE id=?`
+	query += ` WHERE id=? AND provider='chatgpt'`
 	args = append(args, id)
 	res, err := s.ExecContext(ctx, query, args...)
 	if err != nil {
@@ -272,7 +277,7 @@ func (s *Store) PatchAccountManagementFields(ctx context.Context, id int64, patc
 		return err
 	}
 	return s.withTransaction(ctx, nil, func(tx *storeTx) error {
-		return tx.patchAccountManagementFields(ctx, id, patch, sets, args)
+		return tx.patchAccountManagementFields(ctx, ChatGPTProvider, id, patch, sets, args)
 	})
 }
 
@@ -281,7 +286,7 @@ func (s *Store) UpdateAccountCredentials(ctx context.Context, id int64, access, 
 	_, err := s.ExecContext(ctx, `UPDATE accounts SET
 		access_token=?, refresh_token=CASE WHEN ?='' THEN refresh_token ELSE ? END,
 		expires_at=?, status=?, last_error=?, last_refresh_at=?, updated_at=?
-		WHERE id=?`,
+		WHERE id=? AND provider='chatgpt'`,
 		access, refresh, refresh, expiresAt, status, lastErr, NowMS(), NowMS(), id)
 	if err != nil {
 		return fmt.Errorf("store: update credentials: %w", err)
@@ -307,7 +312,7 @@ func (s *Store) AttachChatGPTCredential(ctx context.Context, id int64, credentia
 	result, err := s.ExecContext(ctx, `UPDATE accounts SET
 	 enabled=CASE WHEN access_token='' THEN 1 ELSE enabled END,
 	 email=?,plan_type=?,access_token=?,refresh_token=?,id_token=?,oauth_client_id=?,
-	 expires_at=?,status=?,last_error='',last_refresh_at=0,updated_at=? WHERE id=?`,
+	 expires_at=?,status=?,last_error='',last_refresh_at=0,updated_at=? WHERE id=? AND provider='chatgpt'`,
 		email, plan, access, refresh, idToken, clientID, expiresAt, AccountStatusReady, NowMS(), id)
 	if err != nil {
 		return err
@@ -347,7 +352,7 @@ func (s *Store) ClearCodexCredential(ctx context.Context, id int64) error {
 
 // UpdateAccountOAuthClientID stores the issued client id for the ChatGPT credential.
 func (s *Store) UpdateAccountOAuthClientID(ctx context.Context, id int64, clientID string) error {
-	_, err := s.ExecContext(ctx, `UPDATE accounts SET oauth_client_id=?, updated_at=? WHERE id=?`,
+	_, err := s.ExecContext(ctx, `UPDATE accounts SET oauth_client_id=?, updated_at=? WHERE id=? AND provider='chatgpt'`,
 		clientID, NowMS(), id)
 	if err != nil {
 		return fmt.Errorf("store: update oauth client id: %w", err)
@@ -411,7 +416,7 @@ func (s *Store) SaveAccountQuotaIfCurrent(ctx context.Context, id int64, expecte
 		quota_json=?, quota_updated_at=?, quota_error=?,
 		plan_type=CASE WHEN ?='' THEN plan_type ELSE ? END,
 		updated_at=?
-		WHERE id=? AND codex_refresh_token=?`, snapshotJSON, now, quotaErr, planType, planType, now, id, expectedRefresh)
+		WHERE id=? AND provider='chatgpt' AND codex_refresh_token=?`, snapshotJSON, now, quotaErr, planType, planType, now, id, expectedRefresh)
 		if err != nil {
 			return fmt.Errorf("store: compare-and-swap account quota: %w", err)
 		}
@@ -431,7 +436,7 @@ func (s *Store) SaveAccountQuotaIfCurrent(ctx context.Context, id int64, expecte
 
 // GetAccount loads a single account by id.
 func (s *Store) GetAccount(ctx context.Context, id int64) (*Account, error) {
-	row := s.QueryRowContext(ctx, `SELECT `+accountColumns+` FROM accounts WHERE id=?`, id)
+	row := s.QueryRowContext(ctx, `SELECT `+accountColumns+` FROM accounts WHERE id=? AND provider='chatgpt'`, id)
 	a, err := scanAccount(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -447,7 +452,7 @@ func (s *Store) FindAccountByAccountID(ctx context.Context, accountID string) (*
 	if accountID == "" {
 		return nil, nil
 	}
-	row := s.QueryRowContext(ctx, `SELECT `+accountColumns+` FROM accounts WHERE account_id=? LIMIT 1`, accountID)
+	row := s.QueryRowContext(ctx, `SELECT `+accountColumns+` FROM accounts WHERE provider='chatgpt' AND account_id=? LIMIT 1`, accountID)
 	a, err := scanAccount(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -460,7 +465,7 @@ func (s *Store) FindAccountByAccountID(ctx context.Context, accountID string) (*
 
 // ListAccounts returns all accounts ordered by id.
 func (s *Store) ListAccounts(ctx context.Context) ([]*Account, error) {
-	rows, err := s.QueryContext(ctx, `SELECT `+accountColumns+` FROM accounts ORDER BY id`)
+	rows, err := s.QueryContext(ctx, `SELECT `+accountColumns+` FROM accounts WHERE provider='chatgpt' ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list accounts: %w", err)
 	}
@@ -479,7 +484,7 @@ func (s *Store) ListAccounts(ctx context.Context) ([]*Account, error) {
 
 // ListEnabledAccounts returns enabled accounts ordered by id.
 func (s *Store) ListEnabledAccounts(ctx context.Context) ([]*Account, error) {
-	rows, err := s.QueryContext(ctx, `SELECT `+accountColumns+` FROM accounts WHERE enabled=1 ORDER BY id`)
+	rows, err := s.QueryContext(ctx, `SELECT `+accountColumns+` FROM accounts WHERE provider='chatgpt' AND enabled=1 ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list enabled accounts: %w", err)
 	}
@@ -500,7 +505,7 @@ func (s *Store) ListEnabledAccounts(ctx context.Context) ([]*Account, error) {
 func (s *Store) ListAccountsDueForRefresh(ctx context.Context, deadlineMS int64) ([]*Account, error) {
 	rows, err := s.QueryContext(ctx, `SELECT `+accountColumns+`
 		FROM accounts
-		WHERE enabled=1 AND refresh_token <> '' AND status IN (?, ?, ?) AND expires_at <= ?
+		WHERE provider='chatgpt' AND enabled=1 AND refresh_token <> '' AND status IN (?, ?, ?) AND expires_at <= ?
 		ORDER BY expires_at`, AccountStatusReady, AccountStatusUnknown, AccountStatusExpired, deadlineMS)
 	if err != nil {
 		return nil, fmt.Errorf("store: list refresh candidates: %w", err)
@@ -520,7 +525,7 @@ func (s *Store) ListAccountsDueForRefresh(ctx context.Context, deadlineMS int64)
 
 // DeleteAccount removes an account by id.
 func (s *Store) DeleteAccount(ctx context.Context, id int64) error {
-	return s.withTransaction(ctx, nil, func(tx *storeTx) error { return tx.deleteAccount(ctx, id) })
+	return s.withTransaction(ctx, nil, func(tx *storeTx) error { return tx.deleteAccount(ctx, ChatGPTProvider, id) })
 }
 
 func accountManagementUpdate(patch AccountManagementPatch) ([]string, []any, error) {
@@ -643,9 +648,9 @@ func (tx *storeTx) createAccount(s *Store, ctx context.Context, a *Account, cool
 	return tx.Commit()
 }
 
-func (tx *storeTx) patchAccountManagementFields(ctx context.Context, id int64, patch AccountManagementPatch, sets []string, args []any) error {
-	args = append(args, id)
-	res, err := tx.ExecContext(ctx, "UPDATE accounts SET "+strings.Join(sets, ",")+" WHERE id=?", args...)
+func (tx *storeTx) patchAccountManagementFields(ctx context.Context, provider string, id int64, patch AccountManagementPatch, sets []string, args []any) error {
+	args = append(args, id, provider)
+	res, err := tx.ExecContext(ctx, "UPDATE accounts SET "+strings.Join(sets, ",")+" WHERE id=? AND provider=?", args...)
 	if err != nil {
 		return fmt.Errorf("store: patch account: %w", err)
 	}
@@ -674,7 +679,7 @@ func (tx *storeTx) saveCodexCredential(ctx context.Context, id int64, access str
 	_, err := tx.ExecContext(ctx, `UPDATE accounts SET
 		codex_access_token=?, codex_refresh_token=?, codex_id_token=?, codex_expires_at=?, codex_account_id=?,
 		updated_at=?
-		WHERE id=?`,
+		WHERE id=? AND provider='chatgpt'`,
 		access, refresh, idToken, expiresAt, codexAccountID, NowMS(), id)
 	if err != nil {
 		return fmt.Errorf("store: save codex credential: %w", err)
@@ -702,7 +707,7 @@ func (tx *storeTx) updateCodexCredentialsIfCurrent(ctx context.Context, id int64
 	result, err := tx.ExecContext(ctx, `UPDATE accounts SET
 		codex_access_token=?, codex_refresh_token=CASE WHEN ?='' THEN codex_refresh_token ELSE ? END,
 		codex_expires_at=?, codex_account_id=?, updated_at=?
-		WHERE id=? AND codex_refresh_token=?`,
+		WHERE id=? AND provider='chatgpt' AND codex_refresh_token=?`,
 		access, refresh, refresh, expiresAt, codexAccountID, NowMS(), id, expectedRefresh)
 	if err != nil {
 		return fmt.Errorf("store: compare-and-swap Codex credentials: %w", err)
@@ -751,26 +756,31 @@ func (tx *storeTx) clearCodexCredential(ctx context.Context, id int64) error {
 	return tx.Commit()
 }
 
-func (tx *storeTx) deleteAccount(ctx context.Context, id int64) error {
-	changed := false
+func (tx *storeTx) deleteAccount(ctx context.Context, provider string, id int64) error {
+	// Match ownership before touching any child rows (global IDs are shared).
+	res, err := tx.ExecContext(ctx, `DELETE FROM accounts WHERE id=? AND provider=?`, id, provider)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return tx.Commit()
+	}
 	for _, query := range []string{
-		`DELETE FROM accounts WHERE id=?`,
 		`DELETE FROM account_group_accounts WHERE account_id=?`,
 		`DELETE FROM account_model_catalog WHERE account_id=?`,
 		`DELETE FROM quota_estimates WHERE account_id=?`,
 		`DELETE FROM quota_readings WHERE account_id=?`,
 	} {
-		res, err := tx.ExecContext(ctx, query, id)
+		_, err := tx.ExecContext(ctx, query, id)
 		if err != nil {
 			return fmt.Errorf("store: delete account: %w", err)
 		}
-		if n, err := res.RowsAffected(); err != nil {
-			return err
-		} else if n > 0 {
-			changed = true
-		}
 	}
-	if changed {
+	if provider == ChatGPTProvider {
 		if err := changeCatalogRevision(ctx, tx); err != nil {
 			return err
 		}

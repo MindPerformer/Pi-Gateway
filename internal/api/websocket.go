@@ -198,6 +198,20 @@ func (s *Server) serveWSExchange(ctx context.Context, writer *wsFrameWriter, r *
 	exchangeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	if len(s.providers) > 0 {
+		if ruleErr := s.applyCommonProviderRules(r.WithContext(exchangeCtx), body); ruleErr != nil {
+			_ = writer.writeJSON(exchangeCtx, errorFramePayload(ruleErr))
+			return ruleErr
+		}
+		provider, model, routeErr := s.providerRoute(body)
+		if routeErr != nil {
+			_ = writer.writeJSON(exchangeCtx, errorFramePayload(routeErr))
+			return routeErr
+		}
+		if provider != nil {
+			return provider.serveWS(s, exchangeCtx, writer, r, body, raw, rawIn, model)
+		}
+	}
 	p, apiErr := s.prepare(exchangeCtx, r, raw, "ws")
 	if p != nil && p.Recorder != nil && len(rawIn) > 0 {
 		// Retain the original response.create envelope even when policy blocks it.

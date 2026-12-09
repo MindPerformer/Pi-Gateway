@@ -1,3 +1,4 @@
+import { providerPath, type AccountProvider, type RuleProvider } from './providers'
 import type {
     Account,
     AccountGroup,
@@ -116,6 +117,111 @@ export interface AccountOperationResult {
     error?: string
 }
 
+/** Bind every rule operation, including dry runs and version checks, to one explicit scope. */
+export function rulesFor(provider?: RuleProvider) {
+    const scoped = <T>(path: string, init?: RequestInit) => request<T>(providerPath(path, provider), init)
+    return {
+        async listRules(params: {
+            search?: string;
+            phase?: string;
+            enabled?: boolean;
+            limit?: number;
+            offset?: number
+        } = {}) {
+            const query = new URLSearchParams()
+            for (const [key, value] of Object.entries(params)) if (value !== undefined && value !== '' && key !== 'limit' && key !== 'offset') query.set(key, String(value))
+            const pageSize = params.limit ?? 20
+            query.set('page_size', String(pageSize))
+            query.set('page', String(Math.floor((params.offset ?? 0) / pageSize) + 1))
+            const result = await scoped<RuleList & {page?: number; page_size?: number}>(`/api/rules?${query.toString()}`)
+            return {
+                ...result,
+                limit: result.page_size ?? result.limit ?? pageSize,
+                offset: result.page ? (result.page - 1) * (result.page_size ?? pageSize) : result.offset ?? params.offset ?? 0
+            }
+        },
+        async getRule(id: string) {
+            return scoped<{rule: Rule; version?: number}>(`/api/rules/${encodeURIComponent(id)}`)
+        },
+        async createRule(rule: Rule, expected_version?: number) {
+            return scoped<{rule: Rule; version?: number}>('/api/rules', {
+                method: 'POST',
+                body: JSON.stringify({rule, expected_version})
+            })
+        },
+        async updateRule(id: string, rule: Rule, expected_revision?: number) {
+            return scoped<{rule: Rule; version?: number}>(`/api/rules/${encodeURIComponent(id)}`, {
+                method: 'PUT',
+                body: JSON.stringify({rule, expected_revision})
+            })
+        },
+        async deleteRule(id: string, expected_revision?: number) {
+            const query = expected_revision === undefined ? '' : `?expected_revision=${encodeURIComponent(String(expected_revision))}`
+            return scoped<{
+                ok: boolean;
+                version?: number
+            }>(`/api/rules/${encodeURIComponent(id)}${query}`, {method: 'DELETE'})
+        },
+        async duplicateRule(id: string, expected_revision?: number, name?: string) {
+            return scoped<{
+                rule: Rule;
+                version?: number
+            }>(`/api/rules/${encodeURIComponent(id)}/duplicate`, {
+                method: 'POST',
+                body: JSON.stringify({expected_revision, name})
+            })
+        },
+        async moveRule(id: string, expected_revision: number, direction: 'up' | 'down', expected_version: number) {
+            return scoped<{rules: Rule[]; version?: number}>('/api/rules/reorder', {
+                method: 'POST',
+                body: JSON.stringify({id, expected_revision, direction, expected_version})
+            })
+        },
+        async reorderRules(items: Array<{
+            id: string;
+            expected_revision?: number;
+            order_index?: number;
+            priority?: number
+        }>, expected_version?: number) {
+            return scoped<{rules: Rule[]; version?: number}>('/api/rules/reorder', {
+                method: 'POST',
+                body: JSON.stringify({items, expected_version})
+            })
+        },
+        async batchRules(items: Array<{
+            id: string;
+            expected_revision?: number
+        }>, enabled: boolean, expected_version?: number) {
+            return scoped<{rules: Rule[]; version?: number}>('/api/rules/batch', {
+                method: 'POST',
+                body: JSON.stringify({items, enabled, expected_version})
+            })
+        },
+        async getRuleSchema() {
+            return scoped<BackendRuleSchema>('/api/rules/schema')
+        },
+        async validateRule(rule: Rule | Rule[], asBatch = false) {
+            return scoped<RuleValidation & {rules?: Rule[]}>('/api/rules/validate', {
+                method: 'POST',
+                body: JSON.stringify(asBatch ? {rules: rule} : {rule})
+            })
+        },
+        async simulateRules(payload: RuleSimulationRequest | {rules: Rule[]; phase: string; input: unknown}) {
+            return scoped<{
+                valid: boolean;
+                result?: RuleSimulationResult;
+                errors?: Array<{path: string; message: string}>;
+                error?: string
+            }>('/api/rules/simulate', {method: 'POST', body: JSON.stringify(payload)})
+        },
+        async simulateCapture(payload: CaptureSimulationRequest, signal?: AbortSignal) {
+            return scoped<CaptureSimulationResponse>('/api/rules/simulate-capture', {
+                method: 'POST', body: JSON.stringify(payload), signal,
+            })
+        },
+    }
+}
+
 export const api = {
     officialUsage(startDate: string, endDate: string, accountId?: number) {
         const query = new URLSearchParams({start_date: startDate, end_date: endDate})
@@ -154,8 +260,8 @@ export const api = {
     },
 
     // accounts
-    async listAccounts() {
-        return request<{accounts: Account[]}>('/api/accounts')
+    async listAccounts(provider?: AccountProvider | 'all') {
+        return request<{accounts: Account[]}>(providerPath('/api/accounts', provider))
     },
     async batchAccounts(ids: number[], action: 'enable' | 'disable' | 'recover' | 'add_groups', groupIds: number[] = []) {
         return request<{results: AccountOperationResult[]}>('/api/accounts/batch', {
@@ -395,105 +501,7 @@ export const api = {
     async putSettings(settings: Settings) {
         return request<{settings: Settings}>('/api/settings', {method: 'PUT', body: JSON.stringify(settings)})
     },
-    // unified JSON rules management; the old /api/middlewares client remains below for compatibility.
-    async listRules(params: {
-        search?: string;
-        phase?: string;
-        enabled?: boolean;
-        limit?: number;
-        offset?: number
-    } = {}) {
-        const query = new URLSearchParams()
-        for (const [key, value] of Object.entries(params)) if (value !== undefined && value !== '' && key !== 'limit' && key !== 'offset') query.set(key, String(value))
-        const pageSize = params.limit ?? 20
-        query.set('page_size', String(pageSize))
-        query.set('page', String(Math.floor((params.offset ?? 0) / pageSize) + 1))
-        const result = await request<RuleList & {page?: number; page_size?: number}>(`/api/rules?${query.toString()}`)
-        return {
-            ...result,
-            limit: result.page_size ?? result.limit ?? pageSize,
-            offset: result.page ? (result.page - 1) * (result.page_size ?? pageSize) : result.offset ?? params.offset ?? 0
-        }
-    },
-    async getRule(id: string) {
-        return request<{rule: Rule; version?: number}>(`/api/rules/${encodeURIComponent(id)}`)
-    },
-    async createRule(rule: Rule, expected_version?: number) {
-        return request<{rule: Rule; version?: number}>('/api/rules', {
-            method: 'POST',
-            body: JSON.stringify({rule, expected_version})
-        })
-    },
-    async updateRule(id: string, rule: Rule, expected_revision?: number) {
-        return request<{rule: Rule; version?: number}>(`/api/rules/${encodeURIComponent(id)}`, {
-            method: 'PUT',
-            body: JSON.stringify({rule, expected_revision})
-        })
-    },
-    async deleteRule(id: string, expected_revision?: number) {
-        const query = expected_revision === undefined ? '' : `?expected_revision=${encodeURIComponent(String(expected_revision))}`
-        return request<{
-            ok: boolean;
-            version?: number
-        }>(`/api/rules/${encodeURIComponent(id)}${query}`, {method: 'DELETE'})
-    },
-    async duplicateRule(id: string, expected_revision?: number, name?: string) {
-        return request<{
-            rule: Rule;
-            version?: number
-        }>(`/api/rules/${encodeURIComponent(id)}/duplicate`, {
-            method: 'POST',
-            body: JSON.stringify({expected_revision, name})
-        })
-    },
-    async moveRule(id: string, expected_revision: number, direction: 'up' | 'down', expected_version: number) {
-        return request<{rules: Rule[]; version?: number}>('/api/rules/reorder', {
-            method: 'POST',
-            body: JSON.stringify({id, expected_revision, direction, expected_version})
-        })
-    },
-    async reorderRules(items: Array<{
-        id: string;
-        expected_revision?: number;
-        order_index?: number;
-        priority?: number
-    }>, expected_version?: number) {
-        return request<{rules: Rule[]; version?: number}>('/api/rules/reorder', {
-            method: 'POST',
-            body: JSON.stringify({items, expected_version})
-        })
-    },
-    async batchRules(items: Array<{
-        id: string;
-        expected_revision?: number
-    }>, enabled: boolean, expected_version?: number) {
-        return request<{rules: Rule[]; version?: number}>('/api/rules/batch', {
-            method: 'POST',
-            body: JSON.stringify({items, enabled, expected_version})
-        })
-    },
-    async getRuleSchema() {
-        return request<BackendRuleSchema>('/api/rules/schema')
-    },
-    async validateRule(rule: Rule | Rule[], asBatch = false) {
-        return request<RuleValidation & {rules?: Rule[]}>('/api/rules/validate', {
-            method: 'POST',
-            body: JSON.stringify(asBatch ? {rules: rule} : {rule})
-        })
-    },
-    async simulateRules(payload: RuleSimulationRequest | {rules: Rule[]; phase: string; input: unknown}) {
-        return request<{
-            valid: boolean;
-            result?: RuleSimulationResult;
-            errors?: Array<{path: string; message: string}>;
-            error?: string
-        }>('/api/rules/simulate', {method: 'POST', body: JSON.stringify(payload)})
-    },
-    async simulateCapture(payload: CaptureSimulationRequest, signal?: AbortSignal) {
-        return request<CaptureSimulationResponse>('/api/rules/simulate-capture', {
-            method: 'POST', body: JSON.stringify(payload), signal,
-        })
-    },
+    ...rulesFor(),
     async listMiddlewares() {
         return request<{middlewares: Middleware[]}>('/api/middlewares')
     },

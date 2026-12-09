@@ -34,6 +34,20 @@ func TestExportCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	fmt.Printf("RULES_DEFAULTS_JSON=%s\n", raw)
+	scopes := make(map[string]CatalogSpec)
+	for _, scope := range []string{ScopeGemini, ScopeCommon} {
+		spec, err := ScopeCatalog(scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scopes[scope] = spec
+	}
+	raw, err = json.Marshal(scopes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("RULES_SCOPES_JSON=%s\n", raw)
+
 }
 
 func TestCatalogCompleteAndExamplesExecutable(t *testing.T) {

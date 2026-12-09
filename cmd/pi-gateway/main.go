@@ -29,6 +29,7 @@ import (
 	"pi-gateway/internal/middleware"
 	"pi-gateway/internal/modelpricing"
 	"pi-gateway/internal/oauth"
+	"pi-gateway/internal/provideraccounts"
 	"pi-gateway/internal/quota"
 	"pi-gateway/internal/rulesruntime"
 	"pi-gateway/internal/session"
@@ -214,31 +215,35 @@ func runGateway(cfg *config.Config) error {
 	)
 	accountsMgr.StartOfficialUsageRefresher(rootCtx)
 
+	geminiAccounts := provideraccounts.New(st, accountsMgr, factory)
 	dataPlane := api.New(api.Options{
-		Config:         cfg,
-		Store:          st,
-		Accounts:       accountsMgr,
-		Upstream:       upstreamClient,
-		Settings:       settingsHolder,
-		Logger:         logger,
-		Pricing:        priceService,
-		CatalogCache:   sessions,
-		CatalogTTL:     time.Duration(cfg.Redis.CatalogTTLSeconds) * time.Second,
-		CatalogTimeout: time.Duration(cfg.Redis.CommitTimeoutMS) * time.Millisecond,
+		Config:           cfg,
+		Store:            st,
+		Accounts:         accountsMgr,
+		Upstream:         upstreamClient,
+		Settings:         settingsHolder,
+		Logger:           logger,
+		Pricing:          priceService,
+		CatalogCache:     sessions,
+		CatalogTTL:       time.Duration(cfg.Redis.CatalogTTLSeconds) * time.Second,
+		CatalogTimeout:   time.Duration(cfg.Redis.CommitTimeoutMS) * time.Millisecond,
+		GeminiAccounts:   geminiAccounts,
+		GeminiHTTPClient: factory.HTTPClient,
 	})
 
 	defer dataPlane.Close()
 
 	adminServer := admin.New(admin.Options{
-		Config:   cfg,
-		Store:    st,
-		Accounts: accountsMgr,
-		Settings: settingsHolder,
-		Flows:    flows,
-		Upstream: upstreamClient,
-		Factory:  factory,
-		Logger:   logger,
-		Pricing:  priceService,
+		GeminiAccounts: geminiAccounts,
+		Config:         cfg,
+		Store:          st,
+		Accounts:       accountsMgr,
+		Settings:       settingsHolder,
+		Flows:          flows,
+		Upstream:       upstreamClient,
+		Factory:        factory,
+		Logger:         logger,
+		Pricing:        priceService,
 	})
 	if err := adminServer.BootstrapPassword(rootCtx); err != nil {
 		return err

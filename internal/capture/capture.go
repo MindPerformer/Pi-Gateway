@@ -558,3 +558,10 @@ func (r *Recorder) fillFramePayloadLocked(frame *store.Frame, raw []byte, parsed
 		r.truncated = true
 	}
 }
+
+// SetProvider records the selected upstream family, not a client-supplied label.
+func (r *Recorder) SetProvider(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cap.Provider = id
+}

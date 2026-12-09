@@ -24,6 +24,7 @@ import (
 	"pi-gateway/internal/middleware"
 	"pi-gateway/internal/piwire"
 	"pi-gateway/internal/pricing"
+	"pi-gateway/internal/providers/gemini"
 	"pi-gateway/internal/rules"
 	"pi-gateway/internal/rulescapture"
 	"pi-gateway/internal/rulesruntime"
@@ -51,6 +52,7 @@ type Server struct {
 	wsMaxAge     time.Duration
 	lifecycle    wsLifecycle
 	catalogCache *modelCatalogCache
+	providers    []responsesAdapter
 	shutdownCtx  context.Context
 	shutdownStop context.CancelFunc
 }
@@ -70,6 +72,8 @@ type Options struct {
 	CatalogTimeout time.Duration
 	// WSConnectionMaxAge bounds a downstream connection including active streams.
 	WSConnectionMaxAge time.Duration
+	GeminiAccounts     GeminiAccounts
+	GeminiHTTPClient   func(string) (*http.Client, error)
 }
 
 // New builds the data-plane server.
@@ -82,7 +86,12 @@ func New(opts Options) *Server {
 		opts.WSConnectionMaxAge = time.Hour
 	}
 	shutdownCtx, shutdownStop := context.WithCancel(context.Background())
+	var providers []responsesAdapter
+	if opts.GeminiAccounts != nil && opts.GeminiHTTPClient != nil {
+		providers = append(providers, &geminiBackend{accounts: opts.GeminiAccounts, client: opts.GeminiHTTPClient, endpoint: gemini.Endpoint})
+	}
 	return &Server{
+		providers:    providers,
 		cfg:          opts.Config,
 		store:        opts.Store,
 		accounts:     opts.Accounts,
@@ -163,14 +172,20 @@ type prepared struct {
 
 // prepare pins the rule snapshot before admission and retains diagnostic state
 // for every later early return, including requests which never select an account.
-func (s *Server) prepare(ctx context.Context, r *http.Request, rawBody []byte, clientTransport string) (*prepared, *apiError) {
+func (s *Server) prepare(ctx context.Context, r *http.Request, rawBody []byte, clientTransport string, decoded ...map[string]any) (*prepared, *apiError) {
 	key, err := s.authenticate(ctx, r)
 	if err != nil {
 		return nil, &apiError{Status: http.StatusUnauthorized, Message: "invalid or missing API key", Type: "invalid_request_error"}
 	}
-	clientBody, bodyErr := decodeClientBody(rawBody)
-	if bodyErr != nil {
-		return nil, bodyErr
+	var clientBody map[string]any
+	if len(decoded) != 0 && decoded[0] != nil {
+		clientBody = decoded[0]
+	} else {
+		var bodyErr *apiError
+		clientBody, bodyErr = decodeClientBody(rawBody)
+		if bodyErr != nil {
+			return nil, bodyErr
+		}
 	}
 	compactDirect := strings.HasSuffix(r.URL.Path, "/responses/compact")
 	compact, compactErr := detectCompaction(clientBody, compactDirect)
@@ -618,7 +633,7 @@ func readBody(r *http.Request) ([]byte, error) {
 
 // handleHealth reports liveness plus basic upstream/pool state.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	accounts, err := s.store.ListAccounts(r.Context())
+	accounts, err := s.store.ListProviderAccounts(r.Context(), "all")
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"status": "degraded", "error": err.Error()})
 		return
@@ -833,6 +848,10 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	// Resolve mappings once, exactly as piwire.BuildRequest does. Even a native
 	// model name must be omitted if configuration remaps it to a blocked target.
 	mappings := s.settings.Get().ModelMappings
+	if err := s.mergeProviderCatalog(r.Context(), key, available, observed); err != nil {
+		writeError(w, &apiError{Status: http.StatusInternalServerError, Message: "could not load provider models", Type: "server_error"})
+		return
+	}
 	observeModelAliases(mappings, observed)
 	ids := make([]string, 0, len(observed))
 	for id := range observed {

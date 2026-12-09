@@ -26,7 +26,7 @@ export async function checkRuleApi() {
     module.filename = module.id;
     module.paths = Module._nodeModulePaths(root);
     module._compile(bundle.outputFiles[0].text, module.filename)
-    const {api, ApiError} = module.exports
+    const {api, ApiError, rulesFor} = module.exports
     const calls = []
     const original = globalThis.fetch
     let response = {rules: [], total: 60, page: 3, page_size: 20, version: 9}
@@ -84,6 +84,28 @@ export async function checkRuleApi() {
         assert.deepEqual(JSON.parse(calls.at(-1).options.body), {rule, phase: 'request', input})
         await api.updateMiddleware('drop_tools', {config: '{}', expected_revision: 3});
         assert.equal(JSON.parse(calls.at(-1).options.body).expected_revision, 3)
+        // Even a conflicting record ID or a batch request remains in the selected namespace.
+        for (const provider of ['chatgpt', 'gemini', 'common']) {
+            const scoped = rulesFor(provider), start = calls.length
+            await scoped.listRules({limit: 5, offset: 10})
+            await scoped.getRule('id/with slash')
+            await scoped.createRule(rule, 9)
+            await scoped.updateRule('id/with slash', rule, 3)
+            await scoped.deleteRule('id/with slash', 3)
+            await scoped.duplicateRule('id/with slash', 3)
+            await scoped.moveRule('id/with slash', 3, 'down', 9)
+            await scoped.reorderRules([{id: 'id/with slash', priority: 9}], 9)
+            await scoped.batchRules([{id: 'id/with slash', expected_revision: 3}], true, 9)
+            await scoped.getRuleSchema()
+            await scoped.validateRule(rule)
+            await scoped.simulateRules({rule, phase: 'request', input})
+            if (provider === 'chatgpt') await scoped.simulateCapture({capture_id: 1, rule})
+            const routes = calls.slice(start).map(({path}) => new URL(path, 'http://localhost'))
+            assert(routes.every(route => route.searchParams.get('provider') === provider))
+            assert.equal(routes[0].searchParams.get('page'), '3')
+            assert.equal(routes[4].searchParams.get('expected_revision'), '3')
+            assert.equal(routes[4].pathname, '/api/rules/id%2Fwith%20slash')
+        }
         await api.clearCaptures(undefined, true);
         assert.equal(calls.at(-1).path, '/api/captures?unassigned=true')
         status = 409;

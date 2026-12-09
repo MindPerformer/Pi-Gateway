@@ -151,7 +151,7 @@ async function openAccounts(row: SavedProxy) {
  linkedOnly.value = true
  accountPage.value = 1
  try {
-  const result = await api.listAccounts()
+  const result = await api.listAccounts('all')
   if (accountsProxy.value?.id !== row.id) { return }
   allAccounts.value = result.accounts
   selectedIDs.value = result.accounts.filter(account => account.proxy_id === row.id).map(account => account.id)
@@ -238,7 +238,7 @@ async function saveAccounts() {
    <div class="flex flex-wrap items-center justify-between gap-3 mb-4"><label class="search-field proxy-search"><Search aria-hidden="true" /><input v-model="accountSearch" class="input" :placeholder="l.accountSearch" :aria-label="l.accountSearch" /></label><button class="btn" :disabled="accountsLoading || accountsSaving" @click="linkedOnly = !linkedOnly">{{ linkedOnly ? l.assign : l.linkedOnly }}</button></div>
    <p v-if="accountsError" class="proxy-danger mb-3 text-sm" role="alert">{{ accountsError }}</p>
    <div class="table-scroll proxy-accounts-scroll" :aria-busy="accountsLoading"><table class="w-full"><thead><tr><th class="th w-10"></th><th class="th">{{ l.account }}</th><th class="th">{{ l.plan }}</th><th class="th">{{ l.currentProxy }}</th></tr></thead><tbody>
-    <tr v-for="account in visibleAccounts" :key="account.id" class="row-hover"><td class="td"><input v-model="selectedIDs" type="checkbox" :value="account.id" :aria-label="`${l.assign}: ${account.name}`" :disabled="accountsSaving" /></td><td class="td"><div class="font-medium">{{ account.name }}</div><div class="proxy-muted text-xs font-mono mt-1">{{ account.email || '—' }}</div></td><td class="td"><Badge tone="neutral">{{ account.plan_type || '—' }}</Badge></td><td class="td proxy-muted"><span v-if="account.proxy_id === accountsProxy?.id">{{ accountsProxy?.name }}</span><code v-else class="text-xs break-all">{{ account.proxy_display === 'direct' ? l.direct : account.proxy_display }}</code></td></tr>
+    <tr v-for="account in visibleAccounts" :key="account.id" class="row-hover"><td class="td"><input v-model="selectedIDs" type="checkbox" :value="account.id" :aria-label="`${l.assign}: ${account.name}`" :disabled="accountsSaving" /></td><td class="td"><div class="font-medium">{{ account.name }} <Badge tone="neutral">{{ account.provider === 'gemini' ? 'Gemini' : 'ChatGPT' }}</Badge></div><div class="proxy-muted text-xs font-mono mt-1">{{ account.email || '—' }}</div></td><td class="td"><Badge tone="neutral">{{ account.plan_type || '—' }}</Badge></td><td class="td proxy-muted"><span v-if="account.proxy_id === accountsProxy?.id">{{ accountsProxy?.name }}</span><code v-else class="text-xs break-all">{{ account.proxy_display === 'direct' ? l.direct : account.proxy_display }}</code></td></tr>
     <tr v-if="!visibleAccounts.length"><td colspan="4" class="proxy-empty">{{ (() => { if (accountsLoading) { return l.loading; } if (!allAccounts.length) { return l.noAccounts; } return l.noLinked; })() }}</td></tr>
    </tbody></table></div>
    <div class="proxy-pagination !px-0"><span>{{ selectedIDs.length }} {{ l.selected }}</span><div class="flex items-center gap-2"><button class="btn btn-ghost btn-icon" :disabled="accountPage <= 1" :aria-label="l.previous" @click="accountPage--"><ChevronLeft /></button><span>{{ accountPage }} / {{ accountPages }}</span><button class="btn btn-ghost btn-icon" :disabled="accountPage >= accountPages" :aria-label="l.next" @click="accountPage++"><ChevronRight /></button></div></div>

@@ -4,6 +4,7 @@
 import {uiOptionsEn, uiOptionsZh} from './uiOptionsMessages'
 import {rulesEn, rulesZh} from './rulesMessages'
 import {captureRulesEn, captureRulesZh} from './captureRulesMessages'
+import {providerEn, providerZh} from './providerMessages'
 import {pricingEn, pricingZh} from './pricingMessages'
 
 export type Locale = 'en' | 'zh-CN'
@@ -26,6 +27,7 @@ const en = {
     ...rulesEn,
     ...captureRulesEn,
     ...pricingEn,
+    ...providerEn,
     'accounts.groups': 'Groups',
     'accounts.allGroups': 'All groups',
     'accounts.ungrouped': 'Ungrouped',
@@ -649,6 +651,7 @@ const zh: Catalogue = {
     ...rulesZh,
     ...captureRulesZh,
     ...pricingZh,
+    ...providerZh,
     'accounts.groups': '账号分组',
     'accounts.allGroups': '全部分组',
     'accounts.ungrouped': '未分组',

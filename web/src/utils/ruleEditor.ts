@@ -1,3 +1,4 @@
+import type {RuleProvider} from '../api/providers'
 import {cloneJson} from './cloneJson'
 import type {JsonValue, Rule, RuleCondition, RuleField, RuleFieldError} from '../api/rules'
 import {defaultForField, ruleSchema} from './ruleSchema'
@@ -19,9 +20,9 @@ export interface RuleDraft {
     graphRedo?: RuleGraph[]
 }
 
-export function createDraft(rule: Rule, isNew = false): RuleDraft {
+export function createDraft(rule: Rule, isNew = false, provider?: RuleProvider): RuleDraft {
     const code = stringifyRule(rule);
-    const graph = restoreGraphLayout(ruleToGraph(rule))
+    const graph = restoreGraphLayout(ruleToGraph(rule), provider)
     return {
         rule: clone(rule),
         code,
@@ -182,11 +183,13 @@ export function validateRule(value: unknown, schema = ruleSchema): RuleFieldErro
         json(v, path)
         if (!object(v)) return
         if (Object.hasOwn(v, '$expr')) {
+            if (schema.value_expressions && !schema.value_expressions.some(cap => cap.id === 'computed')) {error(path, 'Computed expressions are not supported in this rule scope'); return}
             if (Object.keys(v).length !== 1 || !object(v.$expr)) {error(path, '$expr must be the only key and contain an object'); return }
             keys(v.$expr, ['op', 'args'], `${path}/$expr`)
             if (typeof v.$expr.op !== 'string' || !Array.isArray(v.$expr.args)) {error(path, 'Expression requires op and args'); return }
             v.$expr.args.forEach((arg, i) => expression(arg, `${path}/$expr/args/${i}`))
         } else if (Object.hasOwn(v, '$ref')) {
+            if (schema.value_expressions && !schema.value_expressions.some(cap => cap.id === 'reference')) {error(path, 'References are not supported in this rule scope'); return}
             if (Object.keys(v).length !== 1 || !object(v.$ref)) {
                 error(path, '$ref must be the only key and contain an object');
                 return

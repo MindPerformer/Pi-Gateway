@@ -375,6 +375,9 @@ func (t *usageTracker) cost() (*int64, string) {
 }
 
 func (t *usageTracker) billingDetails() pricing.Breakdown {
+	if t.requestKind == store.RequestKindGeminiSubscription {
+		return pricing.Breakdown{Version: pricing.Version, Model: t.model, PriceSource: "google_ai_ultra_plan", UnavailableReason: "subscription_allowance", UpstreamHost: t.upstreamHost, PricedAt: t.startedMS}
+	}
 	sent := t.tier
 	if t.sentTierKnown {
 		sent = t.sentTier
@@ -415,7 +418,7 @@ func (t *usageTracker) finalize(ctx context.Context, outcome string, errText str
 
 	details := t.billingDetails()
 	costMicros, costSource := details.TotalCostMicros, details.PriceSource
-	if costMicros == nil {
+	if costMicros == nil && t.requestKind != store.RequestKindGeminiSubscription {
 		costSource = "unknown"
 	}
 	detailsJSON, _ := json.Marshal(details)

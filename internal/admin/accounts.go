@@ -17,6 +17,7 @@ import (
 // accountView is the API representation of an account (secrets omitted).
 type accountView struct {
 	*store.Account
+	AuthMode             string    `json:"authMode"`
 	Inflight             int       `json:"inflight"`
 	HasRefreshToken      bool      `json:"has_refresh_token"`
 	HasChatGPTCredential bool      `json:"has_chatgpt_credential"`
@@ -30,7 +31,15 @@ type accountView struct {
 func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	poolBefore := s.store.DB().Stats()
-	accounts, err := s.store.ListAccounts(r.Context())
+	provider := r.URL.Query().Get("provider")
+	if provider == "" {
+		provider = store.ChatGPTProvider
+	}
+	if provider != store.ChatGPTProvider && provider != store.GeminiProvider && provider != "all" {
+		writeErr(w, 400, "unknown account provider")
+		return
+	}
+	accounts, err := s.store.ListProviderAccounts(r.Context(), provider)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -100,7 +109,12 @@ func (s *Server) viewAccount(ctx context.Context, a *store.Account) accountView 
 	if public.InheritedModelRestrictions == nil {
 		public.InheritedModelRestrictions = []store.InheritedModelRestriction{}
 	}
+	authMode := "chatgpt"
+	if a.Provider == store.GeminiProvider {
+		return accountView{Account: &public, AuthMode: "ai_ultra", Inflight: s.accounts.Inflight(a.ID), HasRefreshToken: true, TokenExpiresInMS: expiresIn, ProxyDisplay: proxyDisplay}
+	}
 	return accountView{
+		AuthMode:             authMode,
 		Account:              &public,
 		Inflight:             s.accounts.Inflight(a.ID),
 		HasRefreshToken:      a.RefreshToken != "",
@@ -412,7 +426,15 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	acc, _ := s.store.GetAccount(r.Context(), id)
+	acc, err := s.store.GetAccount(r.Context(), id)
+	if err != nil {
+		writeErr(w, 500, "could not load account")
+		return
+	}
+	if acc == nil {
+		writeErr(w, 404, accountNotFoundMessage)
+		return
+	}
 	if err := s.store.DeleteAccount(r.Context(), id); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

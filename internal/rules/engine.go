@@ -11,12 +11,19 @@ import (
 )
 
 // Engine is an immutable snapshot, safe for concurrent request and response execution.
-type Engine struct{ phases map[string][]compiledRule }
+type Engine struct {
+	phases map[string][]compiledRule
+	scope  string
+}
 
 // Compile validates every rule (including disabled rules), snapshots all values and
 // precompiles every regular expression. There is deliberately no rule-count limit.
 func Compile(definitions []Rule) (*Engine, error) {
-	e := &Engine{phases: map[string][]compiledRule{}}
+	return compileDefinitions(definitions, ScopeChatGPT)
+}
+
+func compileDefinitions(definitions []Rule, scope string) (*Engine, error) {
+	e := &Engine{phases: map[string][]compiledRule{}, scope: scope}
 	ids := map[string]bool{}
 	for i, r := range definitions {
 		path := fmt.Sprintf("/%d", i)
@@ -27,6 +34,11 @@ func Compile(definitions []Rule) (*Engine, error) {
 		cr, err := compileDetachedRule(r, path)
 		if err != nil {
 			return nil, err
+		}
+		if scope != ScopeChatGPT {
+			if err := validateProviderRule(scope, cr.raw, path); err != nil {
+				return nil, err
+			}
 		}
 		e.phases[r.Phase] = append(e.phases[r.Phase], cr)
 	}
@@ -103,10 +115,17 @@ func (e *Engine) Apply(ctx context.Context, phase string, in *Input) (Result, er
 	if err := ctx.Err(); err != nil {
 		return Result{Body: in.Body, Model: in.Model}, err
 	}
-	if !e.HasPhase(phase) {
+	if !e.HasPhase(phase) || (e.scope == ScopeGemini && phase == PhaseResponseEvent && !editableGeminiEvent(in.Body, in.EventType)) {
 		return Result{Body: in.Body, Model: in.Model}, nil
 	}
-	s, err := newPhaseEvaluation(phase, in)
+	if e.scope == ScopeGemini && phase == PhaseResponseEvent && in.EventType == "" {
+		// An editable native event is always a verified step.delta, including
+		// samples supplied without a separate event name in the dry-run API.
+		copy := *in
+		copy.EventType = "step.delta"
+		in = &copy
+	}
+	s, err := newScopedPhaseEvaluation(e.scope, phase, in)
 	if err != nil {
 		return Result{}, err
 	}
@@ -136,6 +155,10 @@ type phaseExecution struct {
 }
 
 func newPhaseEvaluation(phase string, in *Input) (*evaluation, error) {
+	return newScopedPhaseEvaluation(ScopeChatGPT, phase, in)
+}
+
+func newScopedPhaseEvaluation(scope, phase string, in *Input) (*evaluation, error) {
 	body, err := cloneJSON(in.Body)
 	if err != nil {
 		return nil, invalid("/body", "%v", err)
@@ -166,7 +189,9 @@ func newPhaseEvaluation(phase string, in *Input) (*evaluation, error) {
 	if original, ok := facts["original_model"].(string); ok {
 		s.originalModel = original
 	}
-	if phase == PhaseResponseEvent {
+	// Native Gemini events have already been admitted by event_type and
+	// delta.type, not by the ChatGPT wire envelope's type property.
+	if phase == PhaseResponseEvent && scope != ScopeGemini {
 		if err := s.validateResponseEvent(); err != nil {
 			return nil, err
 		}

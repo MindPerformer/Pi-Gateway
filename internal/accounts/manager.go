@@ -45,7 +45,8 @@ type Manager struct {
 	refreshMu    sync.Mutex
 	refreshLocks map[int64]*credentialRefreshLock
 	// rr is the round-robin cursor for deterministic rotation.
-	rr uint64
+	rr         uint64
+	externalRR map[string]uint64
 	// sticky preserves unscoped legacy stickiness without retaining deleted keys
 	// forever. Both caches hold only opaque identity hashes and account IDs.
 	sticky           *session.Memory
@@ -324,6 +325,12 @@ func (m *Manager) eligibleFor(ctx context.Context, key *store.APIKey, model stri
 	if err != nil {
 		return nil, acquisitionQueryError(ctx, err)
 	}
+	return m.filterProviderPolicy(ctx, key, all, model, accountID, includeWaiting)
+}
+
+// filterProviderPolicy is deliberately independent of any provider protocol,
+// token, or catalog. Key, account and enabled group restrictions are identical.
+func (m *Manager) filterProviderPolicy(ctx context.Context, key *store.APIKey, all []*store.Account, model string, accountID int64, includeWaiting bool) ([]*store.Account, error) {
 	now := m.nowTime().UnixMilli()
 	m.mu.Lock()
 	interval := m.requestInterval.Milliseconds()
@@ -344,6 +351,11 @@ func (m *Manager) eligibleFor(ctx context.Context, key *store.APIKey, model stri
 		if blocked {
 			modelDenied = true
 			continue
+		}
+		if a.Provider != store.ChatGPTProvider {
+			// The catalog path needs the effective union, including restrictions
+			// attached only to a key's enabled groups.
+			a.DisabledModels = disabled[a.ID]
 		}
 		out = append(out, a)
 	}
@@ -367,11 +379,17 @@ func (m *Manager) resolveStrategy(key *store.APIKey) string {
 
 // order sorts accounts according to the strategy.
 func (m *Manager) order(accounts []*store.Account, strategy string) []*store.Account {
+	return m.orderForProvider(store.ChatGPTProvider, accounts, strategy)
+}
+func (m *Manager) orderForProvider(provider string, accounts []*store.Account, strategy string) []*store.Account {
 	if len(accounts) == 0 {
 		return nil
 	}
 	m.mu.Lock()
 	cursor := m.rr
+	if provider != store.ChatGPTProvider {
+		cursor = m.externalRR[provider]
+	}
 	weights := m.smartWeights
 	maxPerAccount := m.maxPerAccount
 	now := m.now
@@ -387,7 +405,14 @@ func (m *Manager) order(accounts []*store.Account, strategy string) []*store.Acc
 	ordered := selectAt(candidates, Strategy(strategy), weights, nil, &cursor, now(), maxPerAccount)
 	m.mu.Lock()
 	if strategy == string(StrategyRoundRobin) || strategy == string(StrategySmart) {
-		m.rr = cursor
+		if provider == store.ChatGPTProvider {
+			m.rr = cursor
+		} else {
+			if m.externalRR == nil {
+				m.externalRR = make(map[string]uint64)
+			}
+			m.externalRR[provider] = cursor
+		}
 	}
 	m.mu.Unlock()
 	out := make([]*store.Account, 0, len(ordered))
@@ -467,6 +492,9 @@ func (m *Manager) EnsureFreshToken(ctx context.Context, a *store.Account) (strin
 	if a == nil {
 		return "", "", errors.New("account is nil")
 	}
+	if a.Provider != "" && a.Provider != store.ChatGPTProvider {
+		return "", "", store.ErrAccountProvider
+	}
 	lock := m.refreshLock(a.ID)
 	if err := lock.LockContext(ctx); err != nil {
 		return "", "", err
@@ -530,6 +558,9 @@ func (m *Manager) Refresh(ctx context.Context, a *store.Account) error {
 }
 
 func (m *Manager) refreshPrimaryLocked(ctx context.Context, a *store.Account) error {
+	if a.Provider != "" && a.Provider != store.ChatGPTProvider {
+		return store.ErrAccountProvider
+	}
 	client, err := m.oauthClientFor(a.ProxyURL)
 	var tok *oauth.Token
 	if err == nil {

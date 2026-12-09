@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {reportAccountName} from '../api/providers'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ChartNoAxesCombined, RefreshCw } from 'lucide-vue-next'
 import { api } from '../api/client'
@@ -153,7 +154,7 @@ async function load(next?: StatsRange) {
 }
 onMounted(() => {
 	void load()
-	void api.listAccounts().then(result => { accountNames.value = Object.fromEntries((result.accounts ?? []).map(account => [account.id, account.name])) }).catch(() => { /* Keep IDs as valid fallback labels. */ })
+	void api.listAccounts('all').then(result => { accountNames.value = Object.fromEntries((result.accounts ?? []).map(account => [account.id, reportAccountName(account)])) }).catch(() => { /* Keep IDs as valid fallback labels. */ })
 })
 onBeforeUnmount(() => { generation++ })
 </script>

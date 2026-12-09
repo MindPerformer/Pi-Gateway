@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import {useId, computed, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Ref} from 'vue'
 import { onBeforeRouteLeave, useRoute } from 'vue-router'
-import { api, ApiError } from '../api/client'
+import { rulesFor, ApiError } from '../api/client'
+import { ruleProviders, type RuleProvider } from '../api/providers'
+import ProviderTabs from '../components/providers/ProviderTabs.vue'
 import type { Rule, RuleFieldError, RuleSchema } from '../api/rules'
 import { useToastStore } from '../stores/ui'
 import { useI18n } from '../i18n'
@@ -21,10 +23,14 @@ const formId = useId()
 const { t, locale } = useI18n()
 const listOpen = ref(false)
 const route = useRoute()
+const provider = ref<RuleProvider>('chatgpt')
+const client = computed(() => rulesFor(provider.value))
+const tabPrefix = `${formId}-rules`
+let schemaSequence = 0
 const rules = ref([]) as Ref<Rule[]>
 const schema = shallowRef<RuleSchema>(ruleSchema)
 const schemaWarning = ref('')
-const schemaUnsupported = ref(false)
+const schemaUnsupported = ref(true)
 const total = ref(0)
 const version = ref(0)
 const loading = ref(false)
@@ -41,6 +47,8 @@ const current = computed(() => drafts.value[active.value])
 const page = computed(() => Math.floor(filters.value.offset / filters.value.limit) + 1)
 const pages = computed(() => Math.max(1, Math.ceil(total.value / filters.value.limit)))
 const unsaved = computed(() => Object.entries(drafts.value).filter(([, draft]) => draftDirty(draft)))
+let changingScope = false
+function scopedDraft(rule: Rule, isNew = false) { return createDraft(rule, isNew, provider.value) }
 let loadSequence = 0
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 function message(error: unknown) { return error instanceof Error ? error.message : String(error) }
@@ -48,7 +56,7 @@ function reconcileDrafts() {
     for (const row of rules.value) {
       const draft = row.id ? drafts.value[row.id] : undefined
       if (!draft) { continue }
-      if (!draftDirty(draft)) { drafts.value[row.id!] = createDraft(row) }
+      if (!draftDirty(draft)) { drafts.value[row.id!] = scopedDraft(row) }
       else if (row.revision !== draft.revision) { conflicts.value[row.id!] = row }
     }
 }
@@ -56,7 +64,7 @@ async function load() {
   const sequence = ++loadSequence
   loading.value = true
   try {
-    const result = await api.listRules({search: filters.value.search, phase: filters.value.phase, enabled: filters.value.enabled === '' ? undefined : filters.value.enabled === 'true', limit: filters.value.limit, offset: filters.value.offset})
+    const result = await client.value.listRules({search: filters.value.search, phase: filters.value.phase, enabled: filters.value.enabled === '' ? undefined : filters.value.enabled === 'true', limit: filters.value.limit, offset: filters.value.offset})
     if (sequence !== loadSequence) { return }
     loadError.value = ''
     rules.value = result.rules ?? []
@@ -68,21 +76,53 @@ async function load() {
   } catch (error) { if (sequence === loadSequence) { loadError.value = message(error); toast.error(message(error)) } } finally { if (sequence === loadSequence) { loading.value = false } }
 }
 async function loadSchema() {
-  try { const raw = await api.getRuleSchema(); try { schema.value = adaptSchema(raw); schemaWarning.value = ''; schemaUnsupported.value = false } catch (error) { schemaWarning.value = `${t('rules.schemaUnsupported')} ${message(error)}`; schemaUnsupported.value = true } }
-  catch { schemaWarning.value = t('rules.schemaUnavailable'); schemaUnsupported.value = true }
+  const sequence = ++schemaSequence
+  try {
+    const raw = await client.value.getRuleSchema()
+    if (sequence !== schemaSequence) return
+    try {
+      schema.value = adaptSchema(raw)
+      schemaWarning.value = ''
+      schemaUnsupported.value = false
+    } catch (error) {
+      schemaWarning.value = `${t('rules.schemaUnsupported')} ${message(error)}`
+      schemaUnsupported.value = true
+    }
+  } catch {
+    if (sequence !== schemaSequence) return
+    schemaWarning.value = t('rules.schemaUnavailable')
+    schemaUnsupported.value = true
+  }
 }
 onMounted(() => { void loadSchema(); void load(); window.addEventListener('beforeunload', leaveWindow) })
-onBeforeUnmount(() => { loadSequence++; clearTimeout(searchTimer); window.removeEventListener('beforeunload', leaveWindow) })
-watch(() => filters.value.search, () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { filters.value.offset = 0; void load() }, 250) })
-watch(() => [filters.value.phase, filters.value.enabled, filters.value.limit], () => { filters.value.offset = 0; void load() })
+onBeforeUnmount(() => { loadSequence++; schemaSequence++; clearTimeout(searchTimer); window.removeEventListener('beforeunload', leaveWindow) })
+watch(() => filters.value.search, () => { if (changingScope) return; clearTimeout(searchTimer); searchTimer = setTimeout(() => { filters.value.offset = 0; void load() }, 250) }, {flush: 'sync'})
+watch([() => filters.value.phase, () => filters.value.enabled, () => filters.value.limit], () => { if (changingScope) return; filters.value.offset = 0; void load() }, {flush: 'sync'})
 onBeforeRouteLeave(() => !(unsaved.value.length || legacyDirty.value) || confirm(t('rules.leaveConfirm')))
+function selectProvider(next: RuleProvider) {
+  if (next === provider.value || busy.value) return
+  if ((unsaved.value.length || legacyDirty.value) && !confirm(t('rules.leaveConfirm'))) {
+    document.getElementById(`${tabPrefix}-${provider.value}`)?.focus()
+    return
+  }
+  clearTimeout(searchTimer)
+  provider.value = next
+  drafts.value = {}; conflicts.value = {}; active.value = ''; selected.value = []
+  legacyDirty.value = false; legacyOpen.value = false; listOpen.value = false
+  rules.value = []; total.value = 0; version.value = 0; loadError.value = ''
+  changingScope = true
+  filters.value = {...filters.value, offset: 0, search: '', phase: '', enabled: ''}
+  changingScope = false
+  schemaUnsupported.value = true; schemaWarning.value = ''
+  void loadSchema(); void load()
+}
 function leaveWindow(event: BeforeUnloadEvent) { if (unsaved.value.length || legacyDirty.value) { event.preventDefault(); event.returnValue = '' } }
-function edit(rule: Rule) { if (!rule.id) { return; } if (!drafts.value[rule.id]) { drafts.value[rule.id] = createDraft(rule); } active.value = rule.id }
-function add() { const key = `new:${editorId()}`; drafts.value[key] = createDraft(newRule(), true); active.value = key }
+function edit(rule: Rule) { if (!rule.id) { return; } if (!drafts.value[rule.id]) { drafts.value[rule.id] = scopedDraft(rule); } active.value = rule.id }
+function add() { const key = `new:${editorId()}`; const rule = newRule(); if (!schema.value.phases.includes(rule.phase)) rule.phase = schema.value.phases[0]!; drafts.value[key] = scopedDraft(rule, true); active.value = key }
 function changePage(next: number) { filters.value.offset = Math.max(0, Math.min(pages.value - 1, next - 1)) * filters.value.limit; void load() }
 async function failure(error: unknown, id?: string) {
   toast.error(message(error))
-  if (id && error instanceof ApiError && error.status === 409) { const result = await api.getRule(id).catch(() => null); if (result) { conflicts.value[id] = result.rule; } return }
+  if (id && error instanceof ApiError && error.status === 409) { const result = await client.value.getRule(id).catch(() => null); if (result) { conflicts.value[id] = result.rule; } return }
   const payload = error instanceof ApiError && error.payload && typeof error.payload === 'object' ? error.payload as { errors?: RuleFieldError[] } : undefined
   if (id && drafts.value[id]) { drafts.value[id]!.errors = payload?.errors?.length ? payload.errors : [{path:'', message: message(error)}] }
 }
@@ -92,62 +132,65 @@ async function save(rule: Rule) {
   if (!draft || busy.value) { return }
   busy.value = true
   try {
-    const valid = await api.validateRule(rule)
+    const valid = await client.value.validateRule(rule)
     if (!valid.valid) { draft.errors = valid.errors ?? []; return }
-    const result = draft.isNew ? await api.createRule(rule, version.value) : await api.updateRule(key, rule, draft.revision)
+    const result = draft.isNew ? await client.value.createRule(rule, version.value) : await client.value.updateRule(key, rule, draft.revision)
     delete drafts.value[key]; delete conflicts.value[key]
-    if (result.rule.id) { drafts.value[result.rule.id] = createDraft(result.rule); active.value = result.rule.id }
+    if (result.rule.id) { drafts.value[result.rule.id] = scopedDraft(result.rule); active.value = result.rule.id }
     toast.success(t('rules.saved')); await load()
   } catch (error) { await failure(error, key) } finally { busy.value = false }
 }
 async function toggle(rule: Rule, enabled: boolean) {
   if (!rule.id || busy.value) { return }
   busy.value = true
-  try { await api.batchRules([{id:rule.id, expected_revision:rule.revision}], enabled, version.value); await load() } catch (error) { await failure(error, rule.id) } finally { busy.value = false }
+  try { await client.value.batchRules([{id:rule.id, expected_revision:rule.revision}], enabled, version.value); await load() } catch (error) { await failure(error, rule.id) } finally { busy.value = false }
 }
 async function batch(enabled: boolean) {
   if (!selected.value.length || busy.value) { return }
   busy.value = true
-  try { await api.batchRules(rules.value.filter(r => r.id && selected.value.includes(r.id)).map(r => ({id:r.id!, expected_revision:r.revision})), enabled, version.value); selected.value = []; await load() } catch (error) { await failure(error) } finally { busy.value = false }
+  try { await client.value.batchRules(rules.value.filter(r => r.id && selected.value.includes(r.id)).map(r => ({id:r.id!, expected_revision:r.revision})), enabled, version.value); selected.value = []; await load() } catch (error) { await failure(error) } finally { busy.value = false }
 }
 async function duplicate(rule: Rule) {
   if (!rule.id || busy.value) { return }
   busy.value = true
-  try { const result = await api.duplicateRule(rule.id, rule.revision); await load(); edit(result.rule) } catch (error) { await failure(error, rule.id) } finally { busy.value = false }
+  try { const result = await client.value.duplicateRule(rule.id, rule.revision); await load(); edit(result.rule) } catch (error) { await failure(error, rule.id) } finally { busy.value = false }
 }
 async function remove(rule: Rule) {
   if (!rule.id || busy.value || !confirm(t('rules.deleteConfirm'))) { return }
   busy.value = true
-  try { await api.deleteRule(rule.id, rule.revision); delete drafts.value[rule.id]; delete conflicts.value[rule.id]; if (active.value === rule.id) { active.value = ''; } await load() } catch (error) { await failure(error, rule.id) } finally { busy.value = false }
+  try { await client.value.deleteRule(rule.id, rule.revision); delete drafts.value[rule.id]; delete conflicts.value[rule.id]; if (active.value === rule.id) { active.value = ''; } await load() } catch (error) { await failure(error, rule.id) } finally { busy.value = false }
 }
 async function priority(rule: Rule, event: Event) {
   const input = event.target as HTMLInputElement
   const value = Number(input.value)
   if (!rule.id || !input.reportValidity() || !Number.isSafeInteger(value) || value === rule.priority || busy.value) { return }
   busy.value = true
-  try { await api.updateRule(rule.id, {...rule, priority:value}, rule.revision); await load() } catch (error) { input.value = String(rule.priority); await failure(error, rule.id) } finally { busy.value = false }
+  try { await client.value.updateRule(rule.id, {...rule, priority:value}, rule.revision); await load() } catch (error) { input.value = String(rule.priority); await failure(error, rule.id) } finally { busy.value = false }
 }
 async function move(rule: Rule, direction: -1 | 1) {
   if (!rule.id || busy.value) { return }
   busy.value = true
   try {
     // The server resolves the real same-phase neighbour, including across pages/filters.
-    await api.moveRule(rule.id, rule.revision!, direction === -1 ? 'up' : 'down', version.value)
+    await client.value.moveRule(rule.id, rule.revision!, direction === -1 ? 'up' : 'down', version.value)
     await load()
   } catch (error) { await failure(error, rule.id) } finally { busy.value = false }
 }
-function reloadDraft() { const server = conflicts.value[active.value]; if (!server || !confirm(t('rules.exampleConfirm'))) { return; } drafts.value[active.value] = createDraft(server); delete conflicts.value[active.value] }
+function reloadDraft() { const server = conflicts.value[active.value]; if (!server || !confirm(t('rules.exampleConfirm'))) { return; } drafts.value[active.value] = scopedDraft(server); delete conflicts.value[active.value] }
 function rebaseDraft() { const server = conflicts.value[active.value]; const draft = current.value; if (!server || !draft || !confirm(t('rules.rebaseConfirm'))) { return; } draft.revision = server.revision; draft.rule.revision = server.revision; if (draft.graph) { const root = draft.graph.nodes.find(node => node.kind === 'rule'); if (root) { (root.data as Rule).revision = server.revision } }; draft.base = stringifyRule(server); if (draft.mode === 'visual') { draft.code = stringifyRule(draft.rule); } delete conflicts.value[active.value] }
 </script>
 <template>
   <div class="page-view">
     <PageHeader :title="t('rules.title')" :subtitle="t('rules.subtitle')"><button class="btn" :disabled="loading || busy" @click="loadSchema(); load()"><RefreshCw class="h-3.5 w-3.5" />{{ t('common.refresh') }}</button><button class="btn btn-primary" :disabled="schemaUnsupported" @click="add"><Plus class="h-3.5 w-3.5" />{{ t('rules.add') }}</button></PageHeader>
     <div class="page-content space-y-4">
-      <output v-if="route.query.capture && !current" class="notice" >{{ t('rules.canvas.captureSelected') }}</output>
+      <ProviderTabs :value="provider" :choices="ruleProviders" :prefix="tabPrefix" :label="t('providers.ruleScope')" :disabled="busy" @select="selectProvider" />
+      <section :id="`${tabPrefix}-panel`" role="tabpanel" :aria-labelledby="`${tabPrefix}-${provider}`" class="space-y-4">
+      <p class="text-xs text-[color:var(--color-ink-muted)]">{{ t(`providers.rulesHint.${provider}`) }}</p>
+      <output v-if="provider === 'chatgpt' && route.query.capture && !current" class="notice" >{{ t('rules.canvas.captureSelected') }}</output>
       <p v-if="schemaWarning" class="notice" role="alert">{{ schemaWarning }}</p>
-      <div v-if="loadError" class="notice space-y-2" role="alert"><p>{{ loadError }}</p><button class="btn" @click="legacyOpen = true">{{ t('rules.legacyRepair') }}</button></div>
-      <LegacyRepair v-if="legacyOpen" @dirty="legacyDirty = $event" @retry="load" />
-      <div class="flex flex-wrap gap-2"><input v-model="filters.search" class="input min-w-40 flex-1" :placeholder="t('rules.search')" :aria-label="t('rules.search')" /><label class="sr-only" :for="`${formId}-phase`">{{ t('rules.allPhases') }}</label><select :id="`${formId}-phase`" v-model="filters.phase" class="input !w-auto"><option value="">{{ t('rules.allPhases') }}</option><option v-for="phase in schema.phases" :key="phase" :value="phase">{{ ruleLabel('phase', phase, locale) }}</option></select><label class="sr-only" :for="`${formId}-enabled`">{{ t('rules.allStates') }}</label><select :id="`${formId}-enabled`" v-model="filters.enabled" class="input !w-auto"><option value="">{{ t('rules.allStates') }}</option><option value="true">{{ t('rules.enabled') }}</option><option value="false">{{ t('rules.disabled') }}</option></select><label class="sr-only" :for="`${formId}-limit`">{{ t('accounts.pageSize') }}</label><select :id="`${formId}-limit`" v-model.number="filters.limit" class="input !w-auto"><option :value="20">20</option><option :value="50">50</option><option :value="100">100</option></select></div>
+      <div v-if="loadError" class="notice space-y-2" role="alert"><p>{{ loadError }}</p><button v-if="provider === 'chatgpt'" class="btn" @click="legacyOpen = true">{{ t('rules.legacyRepair') }}</button></div>
+      <LegacyRepair v-if="legacyOpen && provider === 'chatgpt'" @dirty="legacyDirty = $event" @retry="load" />
+      <div class="flex flex-wrap gap-2"><input v-model="filters.search" class="input min-w-40 flex-1" :placeholder="t('rules.search')" :aria-label="t('rules.search')" /><label class="sr-only" :for="`${formId}-phase`">{{ t('rules.allPhases') }}</label><select :id="`${formId}-phase`" v-model="filters.phase" :disabled="schemaUnsupported" class="input !w-auto"><option value="">{{ t('rules.allPhases') }}</option><option v-for="phase in schemaUnsupported ? [] : schema.phases" :key="phase" :value="phase">{{ ruleLabel('phase', phase, locale) }}</option></select><label class="sr-only" :for="`${formId}-enabled`">{{ t('rules.allStates') }}</label><select :id="`${formId}-enabled`" v-model="filters.enabled" class="input !w-auto"><option value="">{{ t('rules.allStates') }}</option><option value="true">{{ t('rules.enabled') }}</option><option value="false">{{ t('rules.disabled') }}</option></select><label class="sr-only" :for="`${formId}-limit`">{{ t('accounts.pageSize') }}</label><select :id="`${formId}-limit`" v-model.number="filters.limit" class="input !w-auto"><option :value="20">20</option><option :value="50">50</option><option :value="100">100</option></select></div>
       <div v-if="selected.length" class="flex gap-2"><button class="btn" :disabled="busy" @click="batch(true)">{{ t('rules.enableSelected') }}</button><button class="btn" :disabled="busy" @click="batch(false)">{{ t('rules.disableSelected') }}</button></div>
       <div v-if="unsaved.length" class="flex flex-wrap gap-2"><button v-for="[key, draft] in unsaved" :key="key" class="btn" @click="active = key">{{ ruleDisplayName(draft.rule,locale) || t('rules.add') }} · {{ t('rules.dirty') }}</button></div>
       <button v-if="current" class="btn" type="button" :aria-expanded="listOpen" @click="listOpen = !listOpen">{{ t('rules.canvas.list') }} ({{ total }})</button>
@@ -162,8 +205,9 @@ function rebaseDraft() { const server = conflicts.value[active.value]; const dra
           </article>
           <div class="flex flex-wrap items-center justify-between gap-2 text-xs"><span>{{ t('rules.pagination', {total, page, pages}) }}</span><div class="flex gap-1"><button class="btn" :disabled="page <= 1 || loading" @click="changePage(page - 1)">{{ t('rules.previous') }}</button><button class="btn" :disabled="page >= pages || loading" @click="changePage(page + 1)">{{ t('rules.next') }}</button></div></div>
         </div>
-        <aside v-if="current && !schemaUnsupported" class="card panel-content min-w-0"><RuleEditor :key="active" :model-value="current" :schema="schema" :busy="busy" :conflict="conflicts[active]" @update:model-value="drafts[active] = $event" @save="save" @close="active = ''" @reload="reloadDraft" @rebase="rebaseDraft" /></aside>
+        <aside v-if="current && !schemaUnsupported" class="card panel-content min-w-0"><RuleEditor :key="`${provider}:${active}`" :provider="provider" :model-value="current" :schema="schema" :busy="busy" :conflict="conflicts[active]" @update:model-value="drafts[active] = $event" @save="save" @close="active = ''" @reload="reloadDraft" @rebase="rebaseDraft" /></aside>
       </div>
+      </section>
     </div>
   </div>
 </template>

@@ -150,13 +150,27 @@ func (s *Store) LoadRuleSet(ctx context.Context) (*RuleSetSnapshot, error) {
 }
 
 func loadRuleSetTx(ctx context.Context, tx *storeTx) (*RuleSetSnapshot, error) {
+	return loadScopedRulesTx(ctx, tx, "chatgpt")
+}
+
+func loadScopedRulesTx(ctx context.Context, tx *storeTx, scope string) (*RuleSetSnapshot, error) {
 	out := &RuleSetSnapshot{Rules: []*RuleRow{}}
 	var migrated int
-	if err := tx.QueryRowContext(ctx, `SELECT version,legacy_migrated,updated_at FROM rule_set_metadata WHERE singleton=1`).Scan(&out.Version, &migrated, &out.UpdatedAt); err != nil {
-		return nil, err
+	query := `SELECT ` + ruleColumns + ` FROM rules ORDER BY ` + ruleOrder
+	var args []any
+	if scope != "chatgpt" {
+		if err := tx.QueryRowContext(ctx, `SELECT version,updated_at FROM provider_rule_sets WHERE scope=?`, scope).Scan(&out.Version, &out.UpdatedAt); err != nil {
+			return nil, err
+		}
+		query = `SELECT ` + ruleColumns + ` FROM provider_rules WHERE scope=? ORDER BY ` + ruleOrder
+		args = []any{scope}
+	} else {
+		if err := tx.QueryRowContext(ctx, `SELECT version,legacy_migrated,updated_at FROM rule_set_metadata WHERE singleton=1`).Scan(&out.Version, &migrated, &out.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out.LegacyMigrated = migrated == 1
 	}
-	out.LegacyMigrated = migrated == 1
-	rows, err := tx.QueryContext(ctx, `SELECT `+ruleColumns+` FROM rules ORDER BY `+ruleOrder)
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -174,6 +188,10 @@ func loadRuleSetTx(ctx context.Context, tx *storeTx) (*RuleSetSnapshot, error) {
 // ListRules uses a consistent count/page/version snapshot. Page limits never apply
 // to LoadRuleSet or the validator used by publication.
 func (s *Store) ListRules(ctx context.Context, filter RuleListFilter) (*RulePage, error) {
+	return s.listRuleScope(ctx, "chatgpt", filter)
+}
+
+func (s *Store) listRuleScope(ctx context.Context, scope string, filter RuleListFilter) (*RulePage, error) {
 	if filter.Page < 1 {
 		filter.Page = 1
 	}
@@ -187,6 +205,9 @@ func (s *Store) ListRules(ctx context.Context, filter RuleListFilter) (*RulePage
 		return nil, fmt.Errorf("%w: page overflow", ErrRuleInvalid)
 	}
 	where, args := " WHERE 1=1", []any{}
+	if scope != "chatgpt" {
+		where, args = " WHERE scope=?", []any{scope}
+	}
 	if search := strings.TrimSpace(filter.Search); search != "" {
 		search = "%" + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(strings.ToLower(search)) + "%"
 		where += ` AND (LOWER(name) LIKE ? ESCAPE '\' OR LOWER(description) LIKE ? ESCAPE '\' OR LOWER(id) LIKE ? ESCAPE '\')`
@@ -200,7 +221,7 @@ func (s *Store) ListRules(ctx context.Context, filter RuleListFilter) (*RulePage
 		where += ` AND enabled=?`
 		args = append(args, boolToInt(*filter.Enabled))
 	}
-	return withStoreTransaction(s, ctx, &sql.TxOptions{ReadOnly: true}, func(tx *storeTx) (*RulePage, error) { return tx.listRules(ctx, filter, where, args) })
+	return withStoreTransaction(s, ctx, &sql.TxOptions{ReadOnly: true}, func(tx *storeTx) (*RulePage, error) { return tx.listRules(ctx, scope, filter, where, args) })
 }
 
 // RuleChange is an atomic mutation. Existing rows always require their revision.
@@ -238,10 +259,18 @@ func (s *Store) PublishRules(ctx context.Context, expectedVersion *int64, change
 
 // withRulePublication retries only acquisition, never validation or mutations.
 func withRulePublication[T any](s *Store, ctx context.Context, use func(*storeTx) (T, error)) (T, error) {
+	return withScopedRulePublication(s, ctx, "chatgpt", use)
+}
+
+func withScopedRulePublication[T any](s *Store, ctx context.Context, scope string, use func(*storeTx) (T, error)) (T, error) {
+	lock, args := `UPDATE rule_set_metadata SET version=version WHERE singleton=1`, []any{}
+	if scope != "chatgpt" {
+		lock, args = `UPDATE provider_rule_sets SET version=version WHERE scope=?`, []any{scope}
+	}
 	for attempt := 0; ; attempt++ {
 		acquired := false
 		result, err := withStoreTransaction(s, ctx, nil, func(tx *storeTx) (T, error) {
-			if _, err := tx.ExecContext(ctx, `UPDATE rule_set_metadata SET version=version WHERE singleton=1`); err != nil {
+			if _, err := tx.ExecContext(ctx, lock, args...); err != nil {
 				var zero T
 				return zero, err
 			}
@@ -523,12 +552,21 @@ func sortRules(rows []*RuleRow) {
 }
 
 func persistRuleTx(ctx context.Context, tx *storeTx, r *RuleRow) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO rules (`+ruleColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
-	 ON CONFLICT(id) DO UPDATE SET rule_json=excluded.rule_json,revision=excluded.revision,
+	return persistRuleScopeTx(ctx, tx, "chatgpt", r)
+}
+
+func persistRuleScopeTx(ctx context.Context, tx *storeTx, scope string, r *RuleRow) error {
+	insert := `INSERT INTO rules (` + ruleColumns + `) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id)`
+	args := []any{r.ID, string(r.Rule), r.Revision, r.Name, r.Description, r.Phase, boolToInt(r.Enabled), r.Priority, r.OrderIndex, r.CreatedAt, r.UpdatedAt, r.LegacyName, r.Source}
+	if scope != "chatgpt" {
+		insert = `INSERT INTO provider_rules (scope,` + ruleColumns + `) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope,id)`
+		args = append([]any{scope}, args...)
+	}
+	_, err := tx.ExecContext(ctx, insert+` DO UPDATE SET rule_json=excluded.rule_json,revision=excluded.revision,
 	 name=excluded.name,description=excluded.description,phase=excluded.phase,enabled=excluded.enabled,
 	 priority=excluded.priority,order_index=excluded.order_index,updated_at=excluded.updated_at,
 	 legacy_name=excluded.legacy_name,source=excluded.source`,
-		r.ID, string(r.Rule), r.Revision, r.Name, r.Description, r.Phase, boolToInt(r.Enabled), r.Priority, r.OrderIndex, r.CreatedAt, r.UpdatedAt, r.LegacyName, r.Source)
+		args...)
 	return err
 }
 
@@ -677,7 +715,7 @@ func (tx *storeTx) loadRuleSet(ctx context.Context) (*RuleSetSnapshot, error) {
 	return snapshot, nil
 }
 
-func (tx *storeTx) listRules(ctx context.Context, filter RuleListFilter, where string, args []any) (*RulePage, error) {
+func (tx *storeTx) listRules(ctx context.Context, scope string, filter RuleListFilter, where string, args []any) (*RulePage, error) {
 	offset := int64(filter.Page-1) * int64(filter.PageSize)
 	if filter.Offset != nil {
 		if *filter.Offset < 0 {
@@ -686,14 +724,20 @@ func (tx *storeTx) listRules(ctx context.Context, filter RuleListFilter, where s
 		offset = *filter.Offset
 	}
 	out := &RulePage{Rules: []*RuleRow{}, Page: filter.Page, PageSize: filter.PageSize, Limit: filter.PageSize, Offset: offset}
-	if err := tx.QueryRowContext(ctx, `SELECT version FROM rule_set_metadata WHERE singleton=1`).Scan(&out.Version); err != nil {
+	version, versionArgs := `SELECT version FROM rule_set_metadata WHERE singleton=1`, []any{}
+	countQuery, pageQuery := `SELECT COUNT(*) FROM rules`, `SELECT `+ruleColumns+` FROM rules`
+	if scope != "chatgpt" {
+		version, versionArgs = `SELECT version FROM provider_rule_sets WHERE scope=?`, []any{scope}
+		countQuery, pageQuery = `SELECT COUNT(*) FROM provider_rules`, `SELECT `+ruleColumns+` FROM provider_rules`
+	}
+	if err := tx.QueryRowContext(ctx, version, versionArgs...).Scan(&out.Version); err != nil {
 		return nil, err
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM rules`+where, args...).Scan(&out.Total); err != nil {
+	if err := tx.QueryRowContext(ctx, countQuery+where, args...).Scan(&out.Total); err != nil {
 		return nil, err
 	}
 	pageArgs := append(append([]any{}, args...), filter.PageSize, offset)
-	rows, err := tx.QueryContext(ctx, `SELECT `+ruleColumns+` FROM rules`+where+` ORDER BY `+ruleOrder+` LIMIT ? OFFSET ?`, pageArgs...)
+	rows, err := tx.QueryContext(ctx, pageQuery+where+` ORDER BY `+ruleOrder+` LIMIT ? OFFSET ?`, pageArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -717,7 +761,11 @@ func (tx *storeTx) listRules(ctx context.Context, filter RuleListFilter, where s
 }
 
 func (tx *storeTx) publishRules(ctx context.Context, expectedVersion *int64, changes []RuleChange, validate RuleSetValidator) (*RuleSetSnapshot, error) {
-	snapshot, err := loadRuleSetTx(ctx, tx)
+	return tx.publishRuleScope(ctx, "chatgpt", expectedVersion, changes, validate)
+}
+
+func (tx *storeTx) publishRuleScope(ctx context.Context, scope string, expectedVersion *int64, changes []RuleChange, validate RuleSetValidator) (*RuleSetSnapshot, error) {
+	snapshot, err := loadScopedRulesTx(ctx, tx, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -737,6 +785,22 @@ func (tx *storeTx) publishRules(ctx context.Context, expectedVersion *int64, cha
 	snapshot.UpdatedAt = NowMS()
 	if err := validate(ctx, snapshot); err != nil {
 		return nil, err
+	}
+	if scope != "chatgpt" {
+		for _, id := range deleted {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM provider_rules WHERE scope=? AND id=?`, scope, id); err != nil {
+				return nil, err
+			}
+		}
+		for _, row := range changed {
+			if err := persistRuleScopeTx(ctx, tx, scope, row); err != nil {
+				return nil, err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE provider_rule_sets SET version=?,updated_at=? WHERE scope=?`, snapshot.Version, snapshot.UpdatedAt, scope); err != nil {
+			return nil, err
+		}
+		return snapshot, tx.Commit()
 	}
 	if err := persistRuleChanges(ctx, tx, changed, deleted); err != nil {
 		return nil, err

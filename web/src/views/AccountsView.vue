@@ -1,4 +1,9 @@
 <script setup lang="ts">
+import ProviderTabs from '../components/providers/ProviderTabs.vue'
+import GeminiAccounts from '../components/providers/GeminiAccounts.vue'
+import GeminiLogin from '../components/providers/GeminiLogin.vue'
+import {accountInProvider, accountProviders, type AccountProvider, type GeminiSettings} from '../api/providers'
+import {gemini} from '../api/gemini'
 import OfficialUsagePanel from '../components/usage/OfficialUsagePanel.vue'
 import { copyText as copyToClipboard } from "../utils/clipboard"
 import {useId, computed, onMounted, onUnmounted, ref} from 'vue'
@@ -32,6 +37,11 @@ function accountProtocolDefaultLabel(globalValue?: string) {
 	return globalValue ? c('protocolDefault', { value: transportLabel(globalValue) }) : c('settingsFailed')
 }
 
+const provider = ref<AccountProvider>('chatgpt')
+const tabPrefix = `${formId}-accounts`
+const geminiSettings = ref<GeminiSettings>(), geminiSettingsError = ref(''), geminiLocked = ref(false)
+let accountSequence = 0, settingsSequence = 0
+const groupAccounts = ref<Account[]>([]), groupAccountsLoaded = ref(false), groupAccountsError = ref('')
 const accounts = ref<Account[]>([])
 const groups = ref<AccountGroup[]>([])
 const selectedIds = ref<number[]>([])
@@ -49,7 +59,7 @@ const proxyError = ref('')
 // kind "chatgpt" adds a model-access account; kind "codex" links the optional
 // Codex credential for quota reads and catalog sync; generation still uses ChatGPT.
 const wizardOpen = ref(false)
-const wizardKind = ref<'chatgpt' | 'codex'>('chatgpt')
+const wizardKind = ref<AccountProvider | 'codex'>('chatgpt')
 const wizardAccountId = ref('')
 const wizardAccountName = ref('')
 const wizardName = ref('')
@@ -93,18 +103,34 @@ const missingEditGroups = computed(() => editGroupIds.value.filter(id => !groups
 const quotaTarget = ref<Account | null>(null)
 const quotaBusy = ref(false)
 
+async function loadGeminiSettings() {
+    const sequence = ++settingsSequence
+    geminiSettingsError.value = ''
+    try { const result = await gemini.settings(); if (sequence === settingsSequence) geminiSettings.value = result }
+    catch (e) { if (sequence === settingsSequence) { geminiSettings.value = undefined; geminiSettingsError.value = e instanceof Error ? e.message : t('stats.loadFailed') } }
+}
+async function loadGroupAccounts() {
+    groupAccountsLoaded.value = false; groupAccountsError.value = ''
+    try { groupAccounts.value = (await api.listAccounts('all')).accounts ?? []; groupAccountsLoaded.value = true }
+    catch (e) { groupAccountsError.value = e instanceof Error ? e.message : t('stats.loadFailed') }
+}
+function openGroupManager() { groupManagerOpen.value = true; void loadGroupAccounts() }
 async function load() {
+    const sequence = ++accountSequence
+    const scope = provider.value
 	loading.value = true
 	loadError.value = ''
 	try {
-		const result = await api.listAccounts()
-		accounts.value = result.accounts ?? []
+		const result = await api.listAccounts(scope)
+		if (sequence !== accountSequence) return
+		accounts.value = (result.accounts ?? []).filter(account => accountInProvider(account, scope))
 		loaded.value = true
 	} catch (err) {
+		if (sequence !== accountSequence) return
 		loadError.value = err instanceof Error ? err.message : t('stats.loadFailed')
 		toast.error(loadError.value)
 	} finally {
-		loading.value = false
+		if (sequence === accountSequence) loading.value = false
 	}
 }
 
@@ -136,9 +162,22 @@ async function loadSettings() {
 	catch { settings.value = null }
 }
 async function reload() { await Promise.all([load(), loadGroups(), loadProxies(), loadSettings()]) }
-async function groupsChanged() { await Promise.all([load(), loadGroups()]) }
+async function groupsChanged() { await Promise.all([load(), loadGroups(), groupManagerOpen.value ? loadGroupAccounts() : undefined]) }
+function selectProvider(next: AccountProvider) {
+    if (provider.value === next) return
+    accounts.value = []; selectedIds.value = []; loaded.value = false
+    provider.value = next
+    void load()
+    if (next === 'gemini') void loadGeminiSettings()
+}
+async function finishGemini() {
+    closeWizard()
+    if (provider.value !== 'gemini') selectProvider('gemini')
+    else await load()
+    toast.success(t(wizardAccountId.value ? 'providers.reauthorized' : 'providers.accountAdded'))
+}
 onMounted(reload)
-onUnmounted(stopPolling)
+onUnmounted(() => { stopPolling(); accountSequence++; settingsSequence++ })
 
 // ---- quota ----
 
@@ -193,7 +232,8 @@ function applyQuota(accountId: number, quota: Account['quota']) {
 // ---- OAuth ----
 
 const wizardTitle = computed(() =>
-	wizardKind.value === 'codex' ? t('accounts.wizard.codexTitle') : t('accounts.wizard.browserTitle'),
+	wizardKind.value === 'codex' ? t('accounts.wizard.codexTitle')
+        : wizardKind.value === 'gemini' ? t(wizardAccountId.value ? 'providers.reauth' : 'providers.addGemini') : t('accounts.wizard.browserTitle'),
 )
 
 const pasteHintKey = computed(() => {
@@ -209,9 +249,17 @@ const pastePlaceholderKey = computed(() =>
 // openWizard starts a ChatGPT login (kind="chatgpt") or, when an account is
 // given, the Codex quota-credential link for that account (kind="codex").
 function linkChatGPT(account: Account) { openWizard('chatgpt', account) }
-function openWizard(kind: 'chatgpt' | 'codex', account?: Account) {
+function chooseLoginProvider(next: AccountProvider) {
+    if (starting.value || flow.value || geminiLocked.value) return
+    wizardKind.value = next
+    flowError.value = ''
+    if (next === 'gemini') void loadGeminiSettings()
+}
+function openWizard(kind: AccountProvider | 'codex', account?: Account) {
 	resetFlow()
 	wizardKind.value = kind
+    geminiLocked.value = false
+    if (kind === 'gemini') void loadGeminiSettings()
 	wizardAccountId.value = account ? String(account.id) : ''
 	wizardAccountName.value = account?.name ?? ''
 	wizardOpen.value = true
@@ -245,7 +293,7 @@ function proxyPatch(mode: string, url: string): Partial<Pick<Account, 'proxy_id'
 }
 
 async function startFlow() {
-	if (starting.value) { return }
+	if (starting.value || wizardKind.value === 'gemini') { return }
 	stopPolling()
 	const version = pollingVersion
 	starting.value = true
@@ -279,8 +327,9 @@ async function finishFlow(account?: Account) {
 		toast.success(t('accounts.wizard.added', { name: account?.name ?? '' }))
 	}
 	wizardOpen.value = false
-	await load()
-	// Quota is only readable once a Codex credential is attached.
+	if (provider.value !== 'chatgpt') selectProvider('chatgpt')
+    else await load()
+    // Quota is only readable once a Codex credential is attached.
 	if (wizardKind.value === 'chatgpt' && account && account.codex_linked) { void refreshQuota(account) }
 }
 
@@ -505,21 +554,28 @@ async function copyText(value: string, tag: string) {
 <template>
 	<div class="page-view">
 		<PageHeader :title="t('accounts.title')">
-			<template #actions><button type="button" class="btn btn-ghost group-manager-button" @click="groupManagerOpen = true"><Users :size="15" />{{ c('manageGroups') }}</button></template>
+			<template #actions><button type="button" class="btn btn-ghost group-manager-button" @click="openGroupManager"><Users :size="15" />{{ c('manageGroups') }}</button></template>
 		</PageHeader>
 		<div class="page-content accounts-content" :aria-busy="loading">
-			<AccountOverviewCards :accounts="accounts" :loaded="loaded" />
+			<ProviderTabs :value="provider" :choices="accountProviders" :prefix="tabPrefix" :label="t('providers.accountType')" :disabled="batchBusy" @select="selectProvider" />
+            <section :id="`${tabPrefix}-panel`" class="accounts-content" role="tabpanel" :aria-labelledby="`${tabPrefix}-${provider}`">
+            <AccountOverviewCards :accounts="accounts" :loaded="loaded" />
 			<div v-if="loadError" class="notice notice-error" role="alert">{{ loadError }}</div>
 			<div v-if="groupError" class="notice notice-warning" role="alert">{{ t('accounts.groups') }}: {{ groupError }}</div>
-			<AccountManagementTools :accounts="accounts" :groups="groups" :groups-loaded="groupsLoaded" :selected-ids="selectedIds" @changed="groupsChanged" @busy="batchBusy = $event" @clear="selectedIds = []" />
+			<GeminiAccounts v-if="provider === 'gemini'" :accounts="accounts" :groups="groups" :groups-loaded="groupsLoaded" :proxies="proxies" :proxies-loaded="proxiesLoaded" :settings="geminiSettings" :settings-error="geminiSettingsError" :loading="loading" :loaded="loaded" @create="openWizard('gemini')" @reauth="openWizard('gemini', $event)" @reload="load(); loadGeminiSettings()" />
+            <template v-else>
+            <p class="account-control-hint !m-0">{{ t('providers.chatgptAccountsHint') }}</p>
+            <AccountManagementTools :accounts="accounts" :groups="groups" :groups-loaded="groupsLoaded" :selected-ids="selectedIds" @changed="groupsChanged" @busy="batchBusy = $event" @clear="selectedIds = []" />
 			<AccountsTable v-model:selected-ids="selectedIds" :batch-busy="batchBusy" :accounts="accounts" :groups="groups" :groups-loaded="groupsLoaded" :loading="loading" :quota-busy="quotaBusy" :settings="settings"
 				@refresh="reload" @create="openWizard('chatgpt')" @edit="openEdit" @delete="remove" @refresh-token="refresh" @recover="recover"
 				@quota="openQuota" @refresh-quota="refreshQuota" @link="linkCodex" @link-chatgpt="linkChatGPT" @unlink="unlinkCodex" @toggle="toggleEnabled" @protocol="setProtocol"
 				@test="account => { modelTestTarget = account }" />
+            </template>
+            </section>
 		</div>
 
 		<AccountModelTestModal v-if="modelTestTarget" :key="modelTestTarget.id" :account="modelTestTarget" :settings="settings" :proxies="proxies" @close="modelTestTarget = null" />
-		<GroupManagerModal :open="groupManagerOpen" :accounts="accounts" :groups="groups" :loaded="groupsLoaded" :error="groupError" @close="groupManagerOpen = false" @changed="groupsChanged" />
+		<GroupManagerModal :open="groupManagerOpen" :accounts="groupAccounts" :groups="groups" :loaded="groupsLoaded && groupAccountsLoaded" :error="groupError || groupAccountsError" @close="groupManagerOpen = false" @changed="groupsChanged" />
 
 		<!-- Quota detail -->
 		<Modal
@@ -543,7 +599,14 @@ async function copyText(value: string, tag: string) {
 
 		<!-- OAuth wizard -->
 		<Modal :open="wizardOpen" :title="wizardTitle" width="max-w-2xl" @close="closeWizard">
-			<div v-if="!flow" class="space-y-4">
+            <fieldset v-if="!wizardAccountId && wizardKind !== 'codex'" class="login-type-switch mb-4 flex flex-wrap gap-2" :disabled="starting || !!flow || geminiLocked">
+                <legend class="label">{{ t('providers.accountType') }}</legend>
+                <label v-for="choice in accountProviders" :key="choice" class="flex items-center gap-2 text-sm" :class="{chosen: wizardKind === choice}">
+                    <input type="radio" :name="`${formId}-login-type`" :checked="wizardKind === choice" @change="chooseLoginProvider(choice)" />{{ t(`providers.${choice}`) }}
+                </label>
+            </fieldset>
+            <GeminiLogin v-if="wizardOpen && wizardKind === 'gemini'" :account-id="wizardAccountId ? Number(wizardAccountId) : undefined" :account-name="wizardAccountName" :settings="geminiSettings" :settings-error="geminiSettingsError" :proxies="proxies" :proxies-loaded="proxiesLoaded" @cancel="closeWizard" @done="finishGemini" @lock="geminiLocked = $event" @reload="loadGeminiSettings" />
+            <div v-else-if="!flow" class="space-y-4">
 				<p v-if="wizardKind === 'codex'" class="text-[12px] text-[color:var(--color-ink-muted)]">
 					{{ t('accounts.wizard.codexBody', { name: wizardAccountName }) }}
 				</p>
@@ -697,6 +760,10 @@ async function copyText(value: string, tag: string) {
 </template>
 
 <style scoped>
+.login-type-switch label { min-height: 40px; padding: 6px 13px; border: 1px solid var(--color-line); border-radius: 8px; cursor: pointer; }
+.login-type-switch label.chosen { color: var(--color-ink); border-color: var(--color-accent); background: var(--color-canvas); }
+.login-type-switch:disabled label { cursor: default; }
+.login-type-switch input { accent-color: var(--color-accent); }
 .accounts-content { display: grid; min-width: 0; gap: 16px; }
 .group-manager-button { min-width: 0; font-size: 12px; }
 .account-control-hint { margin: 7px 0 0; font-size: 11px; line-height: 1.6; color: var(--color-ink-faint); overflow-wrap: anywhere; }

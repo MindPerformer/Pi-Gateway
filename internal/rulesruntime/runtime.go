@@ -22,11 +22,12 @@ var ErrMigration = errors.New("rules: legacy migration requires repair")
 // Service retains only the current immutable compiled snapshot. In-flight requests
 // retain their own Engine pointer, so publishing cannot change a running stream.
 type Service struct {
-	store   *store.Store
-	mu      sync.Mutex
-	engine  *rules.Engine
-	version int64
-	ensured bool
+	store          *store.Store
+	mu             sync.Mutex
+	engine         *rules.Engine
+	version        int64
+	ensured        bool
+	common, gemini scopeCache
 }
 
 const languageV2Installed = "language-v2-installed"

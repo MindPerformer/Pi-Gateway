@@ -55,6 +55,7 @@ const (
 
 // Capture is one captured client->upstream exchange.
 type Capture struct {
+	Provider            string            `json:"provider"`
 	ID                  int64             `json:"id"`
 	AccountID           int64             `json:"account_id"`
 	AccountName         string            `json:"account_name"`
@@ -92,7 +93,7 @@ const captureColumns = `id, account_id, account_name, api_key_id, api_key_name, 
 	upstream_transport, url, model, session_id, status, outcome, error, duration_ms, ttfb_ms,
 	request_headers, request_body, request_bytes, response_headers, response_frames, response_text,
 	response_id, prompt_tokens, completion_tokens, total_tokens, truncated, created_at,
-	rule_traces, rules_version, rules_trace_truncated, rules_trace_omitted`
+	rule_traces, rules_version, rules_trace_truncated, rules_trace_omitted, provider`
 
 func scanCapture(row interface{ Scan(...any) error }) (*Capture, error) {
 	var c Capture
@@ -103,7 +104,7 @@ func scanCapture(row interface{ Scan(...any) error }) (*Capture, error) {
 		&c.DurationMS, &c.TTFBMS, &reqHeaders, &c.RequestBody, &c.RequestBytes, &respHeaders,
 		&frames, &c.ResponseText, &c.ResponseID, &c.PromptTokens, &c.CompletionTokens,
 		&c.TotalTokens, &truncated, &c.CreatedAt, &traces, &c.RulesVersion,
-		&traceTruncated, &c.RulesTraceOmitted); err != nil {
+		&traceTruncated, &c.RulesTraceOmitted, &c.Provider); err != nil {
 		return nil, err
 	}
 	c.Truncated = truncated == 1
@@ -136,6 +137,12 @@ func scanCapture(row interface{ Scan(...any) error }) (*Capture, error) {
 // InsertCapture stores a capture and trims the owning account's history to limit records.
 // A limit <= 0 disables the trim.
 func (s *Store) InsertCapture(ctx context.Context, c *Capture, limit int) error {
+	if c.Provider == "" {
+		c.Provider = "chatgpt"
+	}
+	if c.Provider != "chatgpt" && c.Provider != "gemini" {
+		return fmt.Errorf("store: invalid capture provider %q", c.Provider)
+	}
 	if c.CreatedAt == 0 {
 		c.CreatedAt = NowMS()
 	}
@@ -169,13 +176,13 @@ func (s *Store) InsertCapture(ctx context.Context, c *Capture, limit int) error 
 		 model, session_id, status, outcome, error, duration_ms, ttfb_ms, request_headers, request_body,
 		 request_bytes, response_headers, response_frames, response_text, response_id,
 		 prompt_tokens, completion_tokens, total_tokens, truncated, created_at,
-		 rule_traces, rules_version, rules_trace_truncated, rules_trace_omitted)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		 rule_traces, rules_version, rules_trace_truncated, rules_trace_omitted, provider)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		c.AccountID, c.AccountName, c.APIKeyID, c.APIKeyName, c.ClientTransport, c.UpstreamTransport,
 		c.URL, c.Model, c.SessionID, c.Status, c.Outcome, c.Error, c.DurationMS, c.TTFBMS,
 		reqHeaders, c.RequestBody, c.RequestBytes, respHeaders, frames, c.ResponseText, c.ResponseID,
 		c.PromptTokens, c.CompletionTokens, c.TotalTokens, boolToInt(c.Truncated), c.CreatedAt,
-		traces, c.RulesVersion, boolToInt(c.RulesTraceTruncated), c.RulesTraceOmitted)
+		traces, c.RulesVersion, boolToInt(c.RulesTraceTruncated), c.RulesTraceOmitted, c.Provider)
 	if err != nil {
 		return fmt.Errorf("store: insert capture: %w", err)
 	}
@@ -250,7 +257,7 @@ func (s *Store) ListCaptures(ctx context.Context, f CaptureFilter) ([]*Capture, 
 		upstream_transport, url, model, session_id, status, outcome, error, duration_ms, ttfb_ms,
 		request_headers, '' AS request_body, request_bytes, response_headers, '[]' AS response_frames,
 		'' AS response_text, response_id, prompt_tokens, completion_tokens, total_tokens, truncated, created_at,
-		'[]' AS rule_traces, rules_version, rules_trace_truncated, rules_trace_omitted`
+		'[]' AS rule_traces, rules_version, rules_trace_truncated, rules_trace_omitted, provider`
 	if f.IncludePayloads {
 		cols = captureColumns
 	}

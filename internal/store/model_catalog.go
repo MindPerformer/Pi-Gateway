@@ -136,7 +136,7 @@ func (s *Store) GetAccountModelCatalog(ctx context.Context, id int64) (*ModelCat
 		COALESCE(c.fetched_at,0), COALESCE(c.attempted_at,0), COALESCE(c.error,''),
 		a.supplemental_models, COALESCE(c.source_catalogs_json,'{}')
 		FROM accounts a LEFT JOIN account_model_catalog c ON c.account_id=a.id
-		WHERE a.id=?`, id).Scan(&raw, &out.FetchedAt, &out.AttemptedAt, &out.Error, &supplementalJSON, &sourcesRaw)
+		WHERE a.id=? AND a.provider='chatgpt'`, id).Scan(&raw, &out.FetchedAt, &out.AttemptedAt, &out.Error, &supplementalJSON, &sourcesRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -174,7 +174,7 @@ func (s *Store) GetAccountModelCatalogs(ctx context.Context, ids []int64) (map[i
 			COALESCE(c.fetched_at,0), COALESCE(c.attempted_at,0), COALESCE(c.error,''),
 			a.supplemental_models, COALESCE(c.source_catalogs_json,'{}')
 			FROM accounts a LEFT JOIN account_model_catalog c ON c.account_id=a.id
-			WHERE a.id IN (`+placeholders+`) ORDER BY a.id`, args...)
+			WHERE a.provider='chatgpt' AND a.id IN (`+placeholders+`) ORDER BY a.id`, args...)
 		if err != nil {
 			return nil, fmt.Errorf("store: read account model catalogs: %w", err)
 		}
@@ -385,7 +385,7 @@ func changeCatalogRevision(ctx context.Context, tx *storeTx) error {
 // BEFORE reading, otherwise a deferred transaction could use a stale snapshot.
 func lockModelCatalogAccount(ctx context.Context, tx *storeTx, id int64) (*Account, error) {
 	if tx.store.driver != "postgres" {
-		res, err := tx.ExecContext(ctx, `UPDATE accounts SET updated_at=updated_at WHERE id=?`, id)
+		res, err := tx.ExecContext(ctx, `UPDATE accounts SET updated_at=updated_at WHERE id=? AND provider='chatgpt'`, id)
 		if err != nil {
 			return nil, fmt.Errorf("store: lock model catalog account: %w", err)
 		}
@@ -396,7 +396,7 @@ func lockModelCatalogAccount(ctx context.Context, tx *storeTx, id int64) (*Accou
 		}
 	}
 	query := `SELECT id, account_id, access_token, refresh_token, id_token, oauth_client_id,
-		codex_access_token, codex_refresh_token, codex_id_token, codex_account_id FROM accounts WHERE id=?`
+		codex_access_token, codex_refresh_token, codex_id_token, codex_account_id FROM accounts WHERE id=? AND provider='chatgpt'`
 	if tx.store.driver == "postgres" {
 		query += " FOR UPDATE"
 	}

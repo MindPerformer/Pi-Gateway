@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { copyText } from "../../utils/clipboard"
 import {computed, ref, shallowRef, toRaw, watch, onBeforeUnmount} from 'vue'
-import {api, ApiError} from '../../api/client'
+import {rulesFor, ApiError} from '../../api/client'
+import type {RuleProvider} from '../../api/providers'
+import NativeRulePreview from './NativeRulePreview.vue'
 import type {Rule, RuleAction, RuleFieldError, RuleSchema} from '../../api/rules'
 import type {RuleCanvasDiagnostics, RuleDebugFocus} from '../../api/ruleSimulation'
 import {useI18n} from '../../i18n'
@@ -17,7 +19,7 @@ import ActionEditor from './ActionEditor.vue'
 import RuleHelp from './RuleHelp.vue'
 import RuleCanvas from './RuleCanvas.vue'
 import CaptureRuleDebugger from './CaptureRuleDebugger.vue'
-const props = defineProps<{modelValue: RuleDraft; schema: RuleSchema; busy?: boolean; conflict?: Rule | null}>()
+const props = defineProps<{provider?: RuleProvider; modelValue: RuleDraft; schema: RuleSchema; busy?: boolean; conflict?: Rule | null}>()
 const emit = defineEmits<{'update:modelValue': [value: RuleDraft]; save: [rule: Rule]; close: []; reload: []; rebase: []}>()
 const {t, locale} = useI18n()
 const toast = useToastStore()
@@ -32,7 +34,7 @@ const sample = shallowRef<unknown>()
 let editingNode: string | undefined
 let inlineHistoryRecorded = false
 watch(debuggerDisabled, disabled=>{if(disabled) { sample.value=undefined }}, {flush:'sync'})
-onBeforeUnmount(()=>persistGraphLayout(graph.value))
+onBeforeUnmount(()=>persistGraphLayout(graph.value, props.provider))
 function receiveSample(value:unknown) { sample.value=debuggerDisabled.value ? undefined : value }
 function receiveDiagnostics(value:RuleCanvasDiagnostics|null) { diagnostics.value=value; if(!value){ sample.value=undefined } }
 const validating = ref(false)
@@ -62,7 +64,7 @@ const phaseHelp = computed(() => props.schema.rule_fields.find(f => f.name === '
 function patch(fields:Partial<RuleDraft>) {emit('update:modelValue',{...props.modelValue,...fields})}
 function updateGraph(next:RuleGraph, history=true) {
     const changed = graphSignature(next) !== graphSignature(graph.value)
-    persistGraphLayout(next)
+    persistGraphLayout(next, props.provider)
     if (!changed) {patch({graph:next}); return}
     const fields:Partial<RuleDraft>={graph:next,errors:[]}
     if (history) {fields.graphUndo=[...(props.modelValue.graphUndo ?? []),clone(graph.value)].slice(-50); fields.graphRedo=[]}
@@ -145,7 +147,7 @@ function formatCode() {
 async function validate() {
     const next=synchronize();if(!next){ return }
     validating.value=true
-    try{const result=await api.validateRule(next);patch({errors:result.errors??[]});if(result.valid){ toast.success(t('rules.validate')) }}catch(error){reportErrors(error)}finally{validating.value=false}
+    try{const result=await rulesFor(props.provider).validateRule(next);patch({errors:result.errors??[]});if(result.valid){ toast.success(t('rules.validate')) }}catch(error){reportErrors(error)}finally{validating.value=false}
 }
 function save(){const next=synchronize();if(next){ emit('save',next) }}
 function loadExample(example:Rule) {
@@ -168,7 +170,7 @@ const shownErrors=computed(()=>[...props.modelValue.errors,...(props.modelValue.
           <span>{{ ruleLabel('phase', phase, locale) }}</span><span class="mt-1 block max-w-64 text-[color:var(--color-ink-muted)]">{{ localHelp(phaseHelp[phase], locale) }}</span>
         </li>
       </ol>
-      <p class="mt-2 text-[color:var(--color-ink-muted)]">{{ locale === 'zh-CN' ? '请求按上述阶段执行；响应事件逐项处理，响应正文用于非流式聚合结果。同阶段优先级越小越先执行，步骤从上到下读取前一步结果。协议默认规则优先级为 -1000；在它之后的规则可以覆盖结果。' : 'Requests follow these stages. Response events run individually; response body rules process non-streaming aggregates. Lower priority runs first within a stage; steps read the preceding result. Protocol defaults use priority -1000; later rules can override their result.' }}</p>
+      <p v-if="!provider || provider === 'chatgpt'" class="mt-2 text-[color:var(--color-ink-muted)]">{{ locale === 'zh-CN' ? '请求按上述阶段执行；响应事件逐项处理，响应正文用于非流式聚合结果。同阶段优先级越小越先执行，步骤从上到下读取前一步结果。协议默认规则优先级为 -1000；在它之后的规则可以覆盖结果。' : 'Requests follow these stages. Response events run individually; response body rules process non-streaming aggregates. Lower priority runs first within a stage; steps read the preceding result. Protocol defaults use priority -1000; later rules can override their result.' }}</p>
     </details>
     <div class="flex flex-wrap items-center justify-between gap-2">
       <h2 class="text-base font-semibold">{{ ruleDisplayName(rule,locale) || t('rules.add') }}</h2>
@@ -187,7 +189,8 @@ const shownErrors=computed(()=>[...props.modelValue.errors,...(props.modelValue.
       <RuleCanvas ref="canvas" :model-value="graph" :schema="schema" :diagnostics="diagnosticLabels" :errors="[...modelValue.errors,...graphProblems]" :sample="sample" :can-undo="!!modelValue.graphUndo?.length" :can-redo="!!modelValue.graphRedo?.length" @update:model-value="updateGraph" @edit="updateNodeById" @edit-start="beginNodeEdit" @edit-end="endNodeEdit" @undo="undo()" @redo="undo(true)" />
     </template>
     <div v-else class="space-y-2"><div class="flex gap-2"><button type="button" class="btn" @click="formatCode">{{ t('rules.format') }}</button><button type="button" class="btn" @click="copyCode">{{ t('rules.copyCode') }}</button></div><textarea data-testid="rule-code" class="input min-h-[28rem] font-mono text-xs" spellcheck="false" :value="modelValue.code" :aria-label="t('rules.code')" @input="patch({code:($event.target as HTMLTextAreaElement).value})" /></div>
-    <CaptureRuleDebugger :rule="rule" :schema="schema" :disabled="debuggerDisabled" @diagnostics="receiveDiagnostics" @focus="debugFocus" @errors="patch({errors:$event})" @sample="receiveSample" />
+    <CaptureRuleDebugger v-if="!provider || provider === 'chatgpt'" :provider="provider" :rule="rule" :schema="schema" :disabled="debuggerDisabled" @diagnostics="receiveDiagnostics" @focus="debugFocus" @errors="patch({errors:$event})" @sample="receiveSample" />
+    <NativeRulePreview v-else :provider="provider" :rule="rule" :disabled="debuggerDisabled" />
     <RuleHelp :schema="schema" @example="loadExample" />
   </form>
 </template>

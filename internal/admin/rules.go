@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 
 	"pi-gateway/internal/middleware"
+	"pi-gateway/internal/providers/gemini"
 	"pi-gateway/internal/rules"
 	"pi-gateway/internal/rulesruntime"
 	"pi-gateway/internal/store"
@@ -58,7 +59,43 @@ func decodeRuleRequest(r *http.Request, dst any) error {
 	return decoder.Decode(dst)
 }
 
-func (s *Server) ensureRules(w http.ResponseWriter, r *http.Request) bool {
+// An omitted query is the established ChatGPT API. Reject unknown, empty or
+// repeated selectors; never silently route them to legacy rules.
+func (s *Server) ruleNamespace(w http.ResponseWriter, r *http.Request) (*store.RuleNamespace, bool) {
+	vs, ok := r.URL.Query()["provider"]
+	scope := rules.ScopeChatGPT
+	if ok {
+		if len(vs) != 1 {
+			writeErr(w, http.StatusBadRequest, "specify exactly one rule provider")
+			return nil, false
+		}
+		scope = vs[0]
+	}
+	ns, err := s.store.RulesFor(scope)
+	if err != nil {
+		writeRuleError(w, err)
+		return nil, false
+	}
+	return ns, true
+}
+
+func (s *Server) chatGPTRulesOnly(w http.ResponseWriter, r *http.Request) bool {
+	ns, ok := s.ruleNamespace(w, r)
+	if !ok {
+		return false
+	}
+	if ns.Scope() != rules.ScopeChatGPT {
+		writeErr(w, http.StatusBadRequest, "this endpoint only supports ChatGPT rule captures and legacy middleware; use /api/rules/simulate for native provider input")
+		return false
+	}
+	return true
+}
+
+func (s *Server) ensureRules(w http.ResponseWriter, r *http.Request, ns *store.RuleNamespace) bool {
+	if ns.Scope() != rules.ScopeChatGPT {
+		return true
+	}
+
 	if err := rulesruntime.New(s.store).Ensure(r.Context()); err != nil {
 		writeRuleError(w, err)
 		return false
@@ -98,6 +135,10 @@ func positiveRuleQuery(r *http.Request, name string, fallback int) (int, error) 
 }
 
 func (s *Server) handleListRules(w http.ResponseWriter, r *http.Request) {
+	ns, validScope := s.ruleNamespace(w, r)
+	if !validScope {
+		return
+	}
 	page, err := positiveRuleQuery(r, "page", 1)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -127,7 +168,7 @@ func (s *Server) handleListRules(w http.ResponseWriter, r *http.Request) {
 	if filter.Search == "" {
 		filter.Search = r.URL.Query().Get("q")
 	}
-	if filter.Phase != "" && !rules.IsPhase(filter.Phase) {
+	if filter.Phase != "" && !rules.ScopeHasPhase(ns.Scope(), filter.Phase) {
 		writeErr(w, http.StatusBadRequest, "invalid phase")
 		return
 	}
@@ -139,10 +180,10 @@ func (s *Server) handleListRules(w http.ResponseWriter, r *http.Request) {
 		}
 		filter.Enabled = &enabled
 	}
-	if !s.ensureRules(w, r) {
+	if !s.ensureRules(w, r, ns) {
 		return
 	}
-	result, err := s.store.ListRules(r.Context(), filter)
+	result, err := ns.ListRules(r.Context(), filter)
 	if err != nil {
 		writeRuleError(w, err)
 		return
@@ -160,10 +201,14 @@ func snapshotRule(snapshot *store.RuleSetSnapshot, id string) *store.RuleRow {
 }
 
 func (s *Server) handleGetRule(w http.ResponseWriter, r *http.Request) {
-	if !s.ensureRules(w, r) {
+	ns, validScope := s.ruleNamespace(w, r)
+	if !validScope {
 		return
 	}
-	snapshot, err := s.store.LoadRuleSet(r.Context())
+	if !s.ensureRules(w, r, ns) {
+		return
+	}
+	snapshot, err := ns.LoadRuleSet(r.Context())
 	if err != nil {
 		writeRuleError(w, err)
 		return
@@ -177,7 +222,7 @@ func (s *Server) handleGetRule(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"rule": row, "version": snapshot.Version})
 }
 
-func editableRule(raw json.RawMessage, id string) (json.RawMessage, error) {
+func editableRule(raw json.RawMessage, id string, scope string) (json.RawMessage, error) {
 	definition, err := rules.ParseRule(raw)
 	if err != nil {
 		return nil, err
@@ -186,13 +231,17 @@ func editableRule(raw json.RawMessage, id string) (json.RawMessage, error) {
 	// Never persist client-supplied revision, ordering or provenance.
 	definition.Revision, definition.OrderIndex = 0, 0
 	definition.CreatedAt, definition.UpdatedAt, definition.LegacyName, definition.Source = "", "", "", ""
-	if _, err := rules.Compile([]rules.Rule{definition}); err != nil {
+	if _, err := rules.CompileScope(scope, []rules.Rule{definition}); err != nil {
 		return nil, err
 	}
 	return rulesruntime.EditableJSON(definition)
 }
 
 func (s *Server) handleCreateRule(w http.ResponseWriter, r *http.Request) {
+	ns, validScope := s.ruleNamespace(w, r)
+	if !validScope {
+		return
+	}
 	var body ruleWriteRequest
 	if err := decodeRuleRequest(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -203,24 +252,28 @@ func (s *Server) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := uuid.NewString()
-	raw, err := editableRule(body.Rule, id)
+	raw, err := editableRule(body.Rule, id, ns.Scope())
 	if err != nil {
 		writeRuleError(w, err)
 		return
 	}
-	if !s.ensureRules(w, r) {
+	if !s.ensureRules(w, r, ns) {
 		return
 	}
-	snapshot, err := s.store.PublishRules(r.Context(), body.ExpectedVersion, []store.RuleChange{{Kind: "create", ID: id, Rule: raw, Source: "user"}}, rulesruntime.ValidateSnapshot)
+	snapshot, err := ns.PublishRules(r.Context(), body.ExpectedVersion, []store.RuleChange{{Kind: "create", ID: id, Rule: raw, Source: "user"}}, rulesruntime.ScopeValidator(ns.Scope()))
 	if err != nil {
 		writeRuleError(w, err)
 		return
 	}
-	_ = s.store.RecordAudit(r.Context(), "rule.created", id)
+	_ = s.auditScopedRule(r.Context(), ns, "rule.created", id)
 	writeJSON(w, http.StatusCreated, map[string]any{"rule": snapshotRule(snapshot, id), "version": snapshot.Version})
 }
 
 func (s *Server) handleUpdateRule(w http.ResponseWriter, r *http.Request) {
+	ns, validScope := s.ruleNamespace(w, r)
+	if !validScope {
+		return
+	}
 	var body ruleWriteRequest
 	if err := decodeRuleRequest(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -231,24 +284,28 @@ func (s *Server) handleUpdateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	raw, err := editableRule(body.Rule, id)
+	raw, err := editableRule(body.Rule, id, ns.Scope())
 	if err != nil {
 		writeRuleError(w, err)
 		return
 	}
-	if !s.ensureRules(w, r) {
+	if !s.ensureRules(w, r, ns) {
 		return
 	}
-	snapshot, err := s.store.PublishRules(r.Context(), body.ExpectedVersion, []store.RuleChange{{Kind: "update", ID: id, ExpectedRevision: body.ExpectedRevision, Rule: raw}}, rulesruntime.ValidateSnapshot)
+	snapshot, err := ns.PublishRules(r.Context(), body.ExpectedVersion, []store.RuleChange{{Kind: "update", ID: id, ExpectedRevision: body.ExpectedRevision, Rule: raw}}, rulesruntime.ScopeValidator(ns.Scope()))
 	if err != nil {
 		writeRuleError(w, err)
 		return
 	}
-	_ = s.store.RecordAudit(r.Context(), "rule.updated", id)
+	_ = s.auditScopedRule(r.Context(), ns, "rule.updated", id)
 	writeJSON(w, http.StatusOK, map[string]any{"rule": snapshotRule(snapshot, id), "version": snapshot.Version})
 }
 
 func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
+	ns, validScope := s.ruleNamespace(w, r)
+	if !validScope {
+		return
+	}
 	var body struct {
 		ExpectedRevision int64  `json:"expected_revision"`
 		ExpectedVersion  *int64 `json:"expected_version,omitempty"`
@@ -271,20 +328,24 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, expectedRevisionRequiredMessage)
 		return
 	}
-	if !s.ensureRules(w, r) {
+	if !s.ensureRules(w, r, ns) {
 		return
 	}
 	id := r.PathValue("id")
-	snapshot, err := s.store.PublishRules(r.Context(), body.ExpectedVersion, []store.RuleChange{{Kind: "delete", ID: id, ExpectedRevision: body.ExpectedRevision}}, rulesruntime.ValidateSnapshot)
+	snapshot, err := ns.PublishRules(r.Context(), body.ExpectedVersion, []store.RuleChange{{Kind: "delete", ID: id, ExpectedRevision: body.ExpectedRevision}}, rulesruntime.ScopeValidator(ns.Scope()))
 	if err != nil {
 		writeRuleError(w, err)
 		return
 	}
-	_ = s.store.RecordAudit(r.Context(), "rule.deleted", id)
+	_ = s.auditScopedRule(r.Context(), ns, "rule.deleted", id)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": snapshot.Version})
 }
 
 func (s *Server) handleDuplicateRule(w http.ResponseWriter, r *http.Request) {
+	ns, validScope := s.ruleNamespace(w, r)
+	if !validScope {
+		return
+	}
 	var body struct {
 		ExpectedRevision int64  `json:"expected_revision"`
 		ExpectedVersion  *int64 `json:"expected_version,omitempty"`
@@ -298,16 +359,16 @@ func (s *Server) handleDuplicateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, expectedRevisionRequiredMessage)
 		return
 	}
-	if !s.ensureRules(w, r) {
+	if !s.ensureRules(w, r, ns) {
 		return
 	}
 	id := uuid.NewString()
-	snapshot, err := s.store.PublishRules(r.Context(), body.ExpectedVersion, []store.RuleChange{{Kind: "duplicate", ID: r.PathValue("id"), NewID: id, ExpectedRevision: body.ExpectedRevision, Name: body.Name}}, rulesruntime.ValidateSnapshot)
+	snapshot, err := ns.PublishRules(r.Context(), body.ExpectedVersion, []store.RuleChange{{Kind: "duplicate", ID: r.PathValue("id"), NewID: id, ExpectedRevision: body.ExpectedRevision, Name: body.Name}}, rulesruntime.ScopeValidator(ns.Scope()))
 	if err != nil {
 		writeRuleError(w, err)
 		return
 	}
-	_ = s.store.RecordAudit(r.Context(), "rule.duplicated", r.PathValue("id")+" -> "+id)
+	_ = s.auditScopedRule(r.Context(), ns, "rule.duplicated", r.PathValue("id")+" -> "+id)
 	writeJSON(w, http.StatusCreated, map[string]any{"rule": snapshotRule(snapshot, id), "version": snapshot.Version})
 }
 
@@ -362,14 +423,18 @@ func (s *Server) handleBatchRules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) publishRuleBatch(w http.ResponseWriter, r *http.Request, version *int64, changes []store.RuleChange, action string) {
+	ns, validScope := s.ruleNamespace(w, r)
+	if !validScope {
+		return
+	}
 	if len(changes) == 0 {
 		writeErr(w, http.StatusBadRequest, "items must not be empty")
 		return
 	}
-	if !s.ensureRules(w, r) {
+	if !s.ensureRules(w, r, ns) {
 		return
 	}
-	snapshot, err := s.store.PublishRules(r.Context(), version, changes, rulesruntime.ValidateSnapshot)
+	snapshot, err := ns.PublishRules(r.Context(), version, changes, rulesruntime.ScopeValidator(ns.Scope()))
 	if err != nil {
 		writeRuleError(w, err)
 		return
@@ -381,7 +446,7 @@ func (s *Server) publishRuleBatch(w http.ResponseWriter, r *http.Request, versio
 			out = append(out, row)
 		}
 	}
-	_ = s.store.RecordAudit(r.Context(), action, strings.Join(ids, ","))
+	_ = s.auditScopedRule(r.Context(), ns, action, strings.Join(ids, ","))
 	writeJSON(w, http.StatusOK, map[string]any{"rules": out, "version": snapshot.Version})
 }
 
@@ -414,6 +479,10 @@ func parseDraftRules(single json.RawMessage, multiple []json.RawMessage) ([]rule
 }
 
 func (s *Server) handleValidateRules(w http.ResponseWriter, r *http.Request) {
+	ns, validScope := s.ruleNamespace(w, r)
+	if !validScope {
+		return
+	}
 	var body struct {
 		Rule  json.RawMessage   `json:"rule"`
 		Rules []json.RawMessage `json:"rules"`
@@ -424,7 +493,7 @@ func (s *Server) handleValidateRules(w http.ResponseWriter, r *http.Request) {
 	}
 	definitions, err := parseDraftRules(body.Rule, body.Rules)
 	if err == nil {
-		_, err = rules.Compile(definitions)
+		_, err = rules.CompileScope(ns.Scope(), definitions)
 	}
 	if err != nil {
 		writeRuleError(w, err)
@@ -438,6 +507,10 @@ func (s *Server) handleValidateRules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSimulateRules(w http.ResponseWriter, r *http.Request) {
+	ns, validScope := s.ruleNamespace(w, r)
+	if !validScope {
+		return
+	}
 	var body struct {
 		Rule  json.RawMessage   `json:"rule"`
 		Rules []json.RawMessage `json:"rules"`
@@ -452,7 +525,7 @@ func (s *Server) handleSimulateRules(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "input is required")
 		return
 	}
-	if !rules.IsPhase(body.Phase) {
+	if !rules.ScopeHasPhase(ns.Scope(), body.Phase) {
 		writeErr(w, http.StatusBadRequest, "invalid phase")
 		return
 	}
@@ -461,7 +534,7 @@ func (s *Server) handleSimulateRules(w http.ResponseWriter, r *http.Request) {
 		writeRuleError(w, err)
 		return
 	}
-	compiled, err := rules.Compile(definitions)
+	compiled, err := rules.CompileScope(ns.Scope(), definitions)
 	if err != nil {
 		writeRuleError(w, err)
 		return
@@ -472,19 +545,55 @@ func (s *Server) handleSimulateRules(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	result, err := compiled.Apply(ctx, body.Phase, body.Input)
 	out := map[string]any{"valid": true, "result": result, "errors": []any{}}
+	if err == nil && !result.Blocked && ns.Scope() == rules.ScopeGemini && body.Phase == rules.PhaseRequest {
+		native, _ := result.Body.(map[string]any)
+		generation, _ := native["generation_config"].(map[string]any)
+		level, _ := generation["thinking_level"].(string)
+		model := result.Model
+		if model == "" {
+			model, _ = native["model"].(string)
+		}
+		if level != "" {
+			if model == "" {
+				out["warnings"] = []string{"No model in this sample; model-specific thinking-level limits were not checked."}
+			} else if !gemini.SupportedThinkingLevel(model, level) {
+				err = fmt.Errorf("Gemini model %q does not support thinking_level %q", model, level)
+			}
+		}
+	}
+
 	if err != nil {
 		out["error"] = err.Error()
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (s *Server) handleRulesSchema(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, rules.Catalog())
+func (s *Server) handleRulesSchema(w http.ResponseWriter, r *http.Request) {
+	ns, validScope := s.ruleNamespace(w, r)
+	if !validScope {
+		return
+	}
+	catalog, err := rules.ScopeCatalog(ns.Scope())
+	if err != nil {
+		writeRuleError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, catalog)
+}
+
+func (s *Server) auditScopedRule(ctx context.Context, ns *store.RuleNamespace, action, detail string) error {
+	if ns.Scope() != rules.ScopeChatGPT {
+		detail = "provider=" + ns.Scope() + " " + detail
+	}
+	return s.store.RecordAudit(ctx, action, detail)
 }
 
 // Legacy compatibility does not initialize rules: an invalid legacy row must
 // remain repairable while the data plane is still using its old chain.
 func (s *Server) handleListLegacyRules(w http.ResponseWriter, r *http.Request) {
+	if !s.chatGPTRulesOnly(w, r) {
+		return
+	}
 	snapshot, err := s.store.LoadRuleSet(r.Context())
 	if err != nil {
 		writeRuleError(w, err)
@@ -578,6 +687,9 @@ func legacySemanticJSON(raw json.RawMessage) ([]byte, error) {
 }
 
 func (s *Server) handleUpdateLegacyRule(w http.ResponseWriter, r *http.Request) {
+	if !s.chatGPTRulesOnly(w, r) {
+		return
+	}
 	name := r.PathValue("name")
 	mw, exists := middleware.Registry()[name]
 	if !exists {

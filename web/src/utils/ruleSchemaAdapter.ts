@@ -1,4 +1,4 @@
-import type {LocalizedHelp, RuleCapability, RuleField, RulePhase, RuleRenderer, RuleSchema} from '../api/rules'
+import type {LocalizedHelp, RuleCapability, RuleField, RulePhase, RuleRenderer, RuleSchema, RuleSource} from '../api/rules'
 import {help} from './ruleSchema'
 
 export interface BackendField {
@@ -70,13 +70,15 @@ export function adaptSchema(raw: BackendRuleSchema): RuleSchema {
         if(!c.label || !c.description)throw new Error(`Incomplete capability documentation: ${c.id}`)
         return {id:c.id,label:c.label,phases:c.phases,description:help(c.description,c.description),fields:c.fields.map(f=>convert(f))}
     })
-    const reference=raw.value_expressions.find(c=>c.id==='reference')!
+    const reference=raw.value_expressions.find(c=>c.id==='reference')
+    const sources = reference?.fields.find(f=>f.name==='source')?.enum ?? raw.conditions.flatMap(c=>c.fields).find(f=>f.name==='source')?.enum
+
     return {
         schema_version:raw.schema_version,phases:raw.phases,
-        sources:['current','original','client','context','vars','item'], encodings:['value','json'],
+        sources: (sources ?? ['current','original','client','context','vars','item']) as RuleSource[], encodings:['value','json'],
         rule_fields:raw.rule_fields.map(f=>convert(f,readonlyRuleFields.includes(f.name))),
         conditions:caps(raw.conditions),actions:caps(raw.actions),
-        condition_fields:[],value_fields:reference.fields.map(f=>convert(f)),
+        condition_fields:[],value_fields:(reference?.fields ?? []).map(f=>convert(f)),
         value_expressions:caps(raw.value_expressions),context_fields:raw.context_fields.map(f=>convert(f)),examples:raw.examples,
     }
 }

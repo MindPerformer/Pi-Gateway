@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {reportAccountName} from '../api/providers'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ChevronLeft, ChevronRight, RefreshCw, Search, SlidersHorizontal } from 'lucide-vue-next'
 import { api } from '../api/client'
@@ -86,7 +87,7 @@ function resizePage() { offset.value = 0; void load() }
 function showDetail(record: UsageRecord) { selectedRecord.value = record; detailOpen.value = true }
 async function loadLookups() {
 	lookupError.value = ''
-	const results = await Promise.allSettled([api.listKeys(), api.listAccounts()])
+	const results = await Promise.allSettled([api.listKeys(), api.listAccounts('all')])
 	if (results[0].status === 'fulfilled') { keys.value = results[0].value.keys ?? [] }
 	if (results[1].status === 'fulfilled') { accounts.value = results[1].value.accounts ?? [] }
 	if (results.some(result => result.status === 'rejected')) { lookupError.value = t('usage.lookupFailed') }
@@ -101,7 +102,7 @@ onBeforeUnmount(() => { generation++; summaryGeneration++ })
 		<div class="page-content usage-content">
 			<UsageSummaryCards :summary="summary" :loading="summaryLoading" />
 			<p v-if="summaryError" role="alert" class="notice notice-error">{{ summaryError }}</p>
-			<OfficialUsagePanel :accounts="accounts" />
+			<OfficialUsagePanel :accounts="accounts.filter(a => a.provider !== 'gemini')" />
 			<section class="card records-card" :aria-busy="loading">
 				<header class="records-header">
 					<div><h2>{{ labels.records }}</h2><p>{{ labels.description }}</p></div>
@@ -115,7 +116,7 @@ onBeforeUnmount(() => { generation++; summaryGeneration++ })
 						</div>
 						<div v-if="showFilters" id="usage-filters" class="filter-fields">
 							<label><span class="label">{{ t('stats.key') }}</span><select v-model="filters.api_key_id" class="input" :disabled="loading"><option value="">{{ t('usage.all') }}</option><option v-for="key in keys" :key="key.id" :value="String(key.id)">{{ key.name }}</option></select></label>
-							<label><span class="label">{{ t('stats.account') }}</span><select v-model="filters.account_id" class="input" :disabled="loading"><option value="">{{ t('usage.all') }}</option><option v-for="account in accounts" :key="account.id" :value="String(account.id)">{{ account.name }}</option></select></label>
+							<label><span class="label">{{ t('stats.account') }}</span><select v-model="filters.account_id" class="input" :disabled="loading"><option value="">{{ t('usage.all') }}</option><option v-for="account in accounts" :key="account.id" :value="String(account.id)">{{ reportAccountName(account) }}</option></select></label>
 							<label><span class="label">{{ t('stats.model') }}</span><input v-model="filters.model" class="input" :placeholder="t('usage.modelPlaceholder')" :disabled="loading" /></label>
 							<label><span class="label">{{ t('usage.outcome') }}</span><select v-model="filters.outcome" class="input" :disabled="loading"><option value="">{{ t('usage.all') }}</option><option v-for="outcome in outcomes" :key="outcome" :value="outcome">{{ t(`usage.outcome.${outcome}`) }}</option></select></label>
 							<button type="button" class="btn btn-ghost" :disabled="loading" @click="reset">{{ t('usage.reset') }}</button>

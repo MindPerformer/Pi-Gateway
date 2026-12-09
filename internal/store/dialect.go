@@ -248,7 +248,7 @@ func postgresConnectionError(phase string, err error) error {
 	return fmt.Errorf("store: PostgreSQL %s: %s", phase, category)
 }
 
-const postgresSchemaVersion int64 = 9
+const postgresSchemaVersion int64 = 10
 
 const postgresVersionSchema = `CREATE TABLE IF NOT EXISTS schema_migrations (
  version BIGINT PRIMARY KEY CHECK (version > 0),
@@ -307,7 +307,8 @@ func (s *Store) migratePostgres() error {
 	// Version 8 adds dynamic pricing state, catalogs, sync/history/version records
 	// and historical usage repricing. Replaying the idempotent schema and additive
 	// columns upgrades all prior versions. Version 9 retains quota estimates
-	// across resets without changing settled usage or API-key charges.
+	// across resets without changing settled usage or API-key charges. Version 10
+	// isolates provider accounts, credentials and rules; existing rows remain ChatGPT.
 	// Execute statements individually: pgx extended protocol rejects multi-command prepares.
 	for _, statement := range strings.Split(postgresSchema(schemaSQL), ";") {
 		if strings.TrimSpace(statement) == "" {

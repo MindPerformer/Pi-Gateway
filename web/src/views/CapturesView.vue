@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {reportAccountName} from '../api/providers'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { api } from '../api/client'
@@ -63,7 +64,7 @@ async function load() {
 }
 
 async function loadAccounts() {
-	const accountResult = await api.listAccounts().catch(() => ({ accounts: [] as Account[] }))
+	const accountResult = await api.listAccounts('all').catch(() => ({ accounts: [] as Account[] }))
 	if (!disposed) { accounts.value = accountResult.accounts ?? [] }
 }
 
@@ -167,7 +168,7 @@ async function clearAll() {
 					<select id="f-account" v-model="filters.account_id" class="input">
 						<option value="">{{ t('captures.filter.allAccounts') }}</option>
 						<option value="unassigned">{{ t('capture.unassigned') }}</option>
-						<option v-for="account in accounts" :key="account.id" :value="account.id">{{ account.name }}</option>
+						<option v-for="account in accounts" :key="account.id" :value="account.id">{{ reportAccountName(account) }}</option>
 					</select>
 				</div>
 				<div>

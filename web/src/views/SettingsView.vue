@@ -7,6 +7,7 @@ import { useToastStore, formatBytes } from '../stores/ui'
 import { useI18n } from '../i18n'
 import PageHeader from '../components/PageHeader.vue'
 import Badge from '../components/Badge.vue'
+import GeminiSettingsPanel from '../components/providers/GeminiSettingsPanel.vue'
 import Toggle from '../components/Toggle.vue'
 import { Activity, Database, Fingerprint, Network, RefreshCw, Save, Settings2, Shield, Sparkles } from 'lucide-vue-next'
 
@@ -280,6 +281,7 @@ const compactionModels = computed(() => [...new Set(['gpt-6-luna', form.value?.c
 
 			<!-- Right column -->
 			<div class="settings-stack">
+				<GeminiSettingsPanel />
 				<section class="card panel-content" aria-labelledby="s-codex-title">
 					<h2 id="s-codex-title" class="section-title"><Settings2 aria-hidden="true" />{{ t('settings.codexSection') }}</h2>
 					<div class="space-y-3">

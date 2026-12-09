@@ -22,6 +22,7 @@ import (
 	"pi-gateway/internal/egress"
 	"pi-gateway/internal/modelpricing"
 	"pi-gateway/internal/oauth"
+	"pi-gateway/internal/provideraccounts"
 	"pi-gateway/internal/settings"
 	"pi-gateway/internal/store"
 	"pi-gateway/internal/upstream"
@@ -35,6 +36,7 @@ type Server struct {
 	cfg                 *config.Config
 	store               *store.Store
 	accounts            *accounts.Manager
+	geminiAccounts      *provideraccounts.Service
 	settings            *settings.Holder
 	flows               *oauth.FlowManager
 	upstream            *upstream.Client
@@ -53,15 +55,16 @@ type Server struct {
 
 // Options configures the admin server.
 type Options struct {
-	Config   *config.Config
-	Store    *store.Store
-	Accounts *accounts.Manager
-	Settings *settings.Holder
-	Flows    *oauth.FlowManager
-	Upstream *upstream.Client
-	Factory  *egress.Factory
-	Pricing  *modelpricing.Service
-	Logger   *slog.Logger
+	Config         *config.Config
+	Store          *store.Store
+	Accounts       *accounts.Manager
+	GeminiAccounts *provideraccounts.Service
+	Settings       *settings.Holder
+	Flows          *oauth.FlowManager
+	Upstream       *upstream.Client
+	Factory        *egress.Factory
+	Pricing        *modelpricing.Service
+	Logger         *slog.Logger
 }
 
 // New builds the admin server.
@@ -81,6 +84,10 @@ func New(opts Options) *Server {
 		pricing:        opts.Pricing,
 		pricingImports: make(chan struct{}, 2),
 		logger:         logger,
+	}
+	s.geminiAccounts = opts.GeminiAccounts
+	if s.geminiAccounts == nil {
+		s.geminiAccounts = provideraccounts.New(opts.Store, opts.Accounts, opts.Factory)
 	}
 	s.bindOAuthProxy()
 	return s
@@ -162,6 +169,7 @@ func (s *Server) Routes(mux *http.ServeMux, spa http.Handler) {
 
 	mux.HandleFunc("GET /api/overview", s.requireAuth(s.handleOverview))
 	s.pricingRoutes(mux)
+	s.providerAccountRoutes(mux)
 
 	mux.HandleFunc("GET /api/proxies", s.requireAuth(s.handleListProxies))
 	mux.HandleFunc("POST /api/proxies", s.requireAuth(s.handleCreateProxy))

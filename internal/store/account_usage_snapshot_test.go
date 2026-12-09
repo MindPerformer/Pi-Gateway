@@ -161,6 +161,7 @@ func snapshotWindows() []accountSnapshotWindow {
 		{name: "not_yet_settled", since: 100, interval: UsageRange{Start: 150, End: 152}, settledBefore: 299},
 		{name: "settled_after_boundary", since: 150, interval: UsageRange{Start: 150, End: 152}, settledBefore: 301},
 		{name: "empty_window", since: 200, interval: UsageRange{Start: 200, End: 200}},
+		{name: "reversed_window", since: 200, interval: UsageRange{Start: 200, End: 100}},
 	}
 }
 
@@ -301,5 +302,24 @@ func BenchmarkAccountUsageSnapshotQuotaUsage(b *testing.B) {
 		if got.Usage.PricedRequests != 300 || got.Usage.CostMicros != 3000 {
 			b.Fatalf("unexpected window aggregate: %+v", got)
 		}
+	}
+}
+
+func TestAccountUsageRevisionUsesPersistedAccount(t *testing.T) {
+	s := openTestStore(t)
+	r := snapshotUsage(100, "settlement-account")
+	id, err := s.StartUsageRecord(t.Context(), &r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	own, other := s.AccountUsageRevision(42), s.AccountUsageRevision(43)
+	r.AccountID = 43 // Finish updates the existing row, not its account.
+	r.Outcome = "succeeded"
+	r.CompletedAt = 110
+	if err := s.FinishUsageRecord(t.Context(), id, &r); err != nil {
+		t.Fatal(err)
+	}
+	if s.AccountUsageRevision(42) == own || s.AccountUsageRevision(43) != other {
+		t.Fatal("settlement did not invalidate the persisted account")
 	}
 }

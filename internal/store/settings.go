@@ -118,6 +118,7 @@ func (s *Store) SaveSettings(ctx context.Context, in *Settings) error {
 	err = s.withTransactionBeginContext(ctx, "store: begin settings tx", func(tx *storeTx) error { return tx.saveSettings(ctx, pairs, now) })
 	if err == nil {
 		s.usageRevision.Add(1)
+		s.invalidateAccountUsageRevisions()
 	}
 	return err
 }

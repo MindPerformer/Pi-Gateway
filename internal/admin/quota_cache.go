@@ -16,10 +16,11 @@ const quotaViewCacheTTL = 5 * time.Second
 const quotaViewCacheLimit = 512
 
 type quotaViewCacheKey struct {
-	account             [32]byte
-	accountUsageRevision uint64
-	prices, quotaPrices *pricing.Snapshot
-	available           bool
+	account                                [32]byte
+	accountUsageRevision, usageViewEpoch     uint64
+	quotaCoverageRevision                   uint64
+	prices, quotaPrices                      *pricing.Snapshot
+	available                               bool
 }
 
 type quotaViewCacheEntry struct {
@@ -51,8 +52,15 @@ func (s *Server) quotaViewKey(account *store.Account) quotaViewCacheKey {
 		fmt.Fprintf(h, "%d:%s", len(value), value)
 	}
 	fmt.Fprintf(h, ":%d", account.QuotaUpdatedAt)
-	key := quotaViewCacheKey{accountUsageRevision: s.store.AccountUsageRevision(account.ID), quotaPrices: s.quotaPriceSnapshot(),
-		available: s.accounts.QuotaClient() != nil}
+	key := quotaViewCacheKey{
+		accountUsageRevision: s.store.AccountUsageRevision(account.ID),
+		usageViewEpoch:       s.store.UsageViewEpoch(),
+		quotaPrices:          s.quotaPriceSnapshot(),
+		available:            s.accounts.QuotaClient() != nil,
+	}
+	if account.CodexLinked() {
+		key.quotaCoverageRevision = s.store.QuotaCoverageRevision()
+	}
 	copy(key.account[:], h.Sum(nil))
 	if s.pricing != nil {
 		key.prices = s.pricing.Snapshot()

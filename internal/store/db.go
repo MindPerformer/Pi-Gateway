@@ -20,12 +20,14 @@ import (
 
 // Store wraps a database/sql pool and exposes typed data access.
 type Store struct {
-	db            *sql.DB
-	path          string
-	driver        string
+	db                    *sql.DB
+	path                  string
+	driver                string
 	usagePricing          atomic.Pointer[usagePricingProvider]
 	usageRevision         atomic.Uint64
+	usageViewEpoch        atomic.Uint64
 	accountUsageRevisions sync.Map // account ID -> *atomic.Uint64
+	usageCoverage         usageCoverageState
 }
 
 // AccountUsageRevision changes only when this account's retained usage changes.
@@ -45,12 +47,12 @@ func (s *Store) bumpAccountUsageRevision(accountID int64) {
 	value.(*atomic.Uint64).Add(1)
 }
 
-// Historical rewrites can affect any account already present in a local cache.
+// UsageViewEpoch changes when pricing or retained history is globally
+// invalidated. Accounts without a local settlement also observe this epoch.
+func (s *Store) UsageViewEpoch() uint64 { return s.usageViewEpoch.Load() }
+
 func (s *Store) invalidateAccountUsageRevisions() {
-	s.accountUsageRevisions.Range(func(_, value any) bool {
-		value.(*atomic.Uint64).Add(1)
-		return true
-	})
+	s.usageViewEpoch.Add(1)
 }
 
 // Options selects a persistence backend. DSN overrides Path for SQLite;

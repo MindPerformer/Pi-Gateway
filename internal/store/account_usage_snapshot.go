@@ -41,9 +41,11 @@ func (s *Store) LoadAccountUsageSnapshot(ctx context.Context, accountID, quotaSi
 		out.Cost = *cost
 	}
 	if quotaPrice != nil {
+		revision := s.QuotaCoverageRevision()
 		if err := s.QueryRowContext(ctx, `SELECT coalesce(min(started_at),0) FROM usage_records WHERE outcome<>'running'`).Scan(&out.FirstOwnAt); err != nil {
 			return nil, err
 		}
+		s.observeUsageCoverage(out.FirstOwnAt, revision)
 	}
 	if price == nil && quotaPrice == nil {
 		return out, nil
@@ -124,7 +126,7 @@ func (s *AccountUsageSnapshot) QuotaUsage(interval UsageRange, settledBefore int
 		hi = lo
 	}
 	for _, c := range s.calls[lo:hi] {
-		if settledBefore > 0 && c.CompletedAt > settledBefore {
+		if !quotaCallIncluded(c, interval, settledBefore) {
 			continue
 		}
 		if c.Succeeded && c.At > out.LastSuccessfulAt {

@@ -172,23 +172,20 @@ func (s *Store) FinishUsageRecord(ctx context.Context, id int64, r *UsageRecord)
 	if r.CompletedAt == 0 {
 		r.CompletedAt = NowMS()
 	}
-	res, err := s.ExecContext(ctx, `UPDATE usage_records SET outcome=?,status_code=?,error_code=?,error_message=?,upstream_send_state=?,
+	var accountID, startedAt int64
+	err := s.QueryRowContext(ctx, `UPDATE usage_records SET outcome=?,status_code=?,error_code=?,error_message=?,upstream_send_state=?,
  input_tokens=?,cached_tokens=?,cache_write_tokens=?,output_tokens=?,reasoning_tokens=?,total_tokens=?,
  connect_ms=?,headers_ms=?,first_event_ms=?,first_token_ms=?,latency_ms=?,cost_micros=?,cost_source=?,price_version=?,completed_at=?,
 	 upstream_transport=CASE WHEN ?='' THEN upstream_transport ELSE ? END,
- model=CASE WHEN ?='' THEN model ELSE ? END,reasoning_effort=?,requested_service_tier=?,service_tier=?,billing_details=? WHERE id=?`,
+ model=CASE WHEN ?='' THEN model ELSE ? END,reasoning_effort=?,requested_service_tier=?,service_tier=?,billing_details=? WHERE id=? RETURNING account_id,started_at`,
 		r.Outcome, r.StatusCode, r.ErrorCode, r.ErrorMessage, r.UpstreamSendState, r.InputTokens, r.CachedTokens, r.CacheWriteTokens, r.OutputTokens, r.ReasoningTokens, r.TotalTokens,
-		r.ConnectMS, r.HeadersMS, r.FirstEventMS, r.FirstTokenMS, r.LatencyMS, r.CostMicros, r.CostSource, r.PriceVersion, r.CompletedAt, r.UpstreamTransport, r.UpstreamTransport, r.Model, r.Model, r.ReasoningEffort, r.RequestedServiceTier, r.ServiceTier, r.BillingDetails, id)
+		r.ConnectMS, r.HeadersMS, r.FirstEventMS, r.FirstTokenMS, r.LatencyMS, r.CostMicros, r.CostSource, r.PriceVersion, r.CompletedAt, r.UpstreamTransport, r.UpstreamTransport, r.Model, r.Model, r.ReasoningEffort, r.RequestedServiceTier, r.ServiceTier, r.BillingDetails, id).Scan(&accountID, &startedAt)
 	if err != nil {
 		return err
 	}
-	if n, err := res.RowsAffected(); err != nil {
-		return err
-	} else if n == 0 {
-		return sql.ErrNoRows
-	}
 	s.usageRevision.Add(1)
-	s.bumpAccountUsageRevision(r.AccountID)
+	s.bumpAccountUsageRevision(accountID)
+	s.noteUsageSettlementCoverage(startedAt)
 	return nil
 }
 
@@ -200,7 +197,7 @@ func (s *Store) ReconcileRunningUsageRecords(ctx context.Context, olderThan int6
 	n, err := res.RowsAffected()
 	if n > 0 {
 		s.usageRevision.Add(1)
-		s.invalidateAccountUsageRevisions()
+		s.invalidateUsageHistory()
 	}
 	return n, err
 }
@@ -235,7 +232,7 @@ func (s *Store) DeleteUsageRecordsBefore(ctx context.Context, cutoff int64, batc
 		total += n
 		if n > 0 {
 			s.usageRevision.Add(1)
-			s.invalidateAccountUsageRevisions()
+			s.invalidateUsageHistory()
 		}
 		if n < int64(batch) {
 			break

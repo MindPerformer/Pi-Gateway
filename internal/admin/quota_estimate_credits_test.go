@@ -69,3 +69,27 @@ func TestQuotaCreditsUseDryHistoryEvenWithoutSavedEstimate(t *testing.T) {
 		})
 	}
 }
+
+func TestQuotaCreditsAcceptUnorderedCalls(t *testing.T) {
+	const start int64 = 1_800_000_000_000
+	db := newAdminTestStore(t)
+	short := quota.Window{LimitID: "codex", Role: "primary", UsedPercent: 25, ResetAt: start + 10000, WindowSeconds: 18000}
+	seedQuotaReading(t, db, 1, start, short)
+	short.UsedPercent = 100
+	seedQuotaReading(t, db, 1, start+1000, short)
+	short.UsedPercent = 25
+	short.ResetAt += 18000000
+	s := &Server{store: db}
+	calls := []quotaConsumedCall{
+		{at: start + 15000, answered: true},
+		{at: start + 1100, answered: true},
+		{at: start - 1, answered: true},
+	}
+	got, err := s.quotaPaidAfterExhaustion(t.Context(), 1, short, &quota.Report{Windows: []quota.Window{short}}, start+20000, calls)
+	if err != nil || !got {
+		t.Fatalf("unordered calls lost exhausted quota usage: got=%v err=%v", got, err)
+	}
+	if calls[0].at != start+15000 {
+		t.Fatal("credit calculation modified caller's order")
+	}
+}

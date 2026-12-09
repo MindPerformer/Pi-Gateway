@@ -21,13 +21,13 @@ type usagePricingProvider struct {
 // SetUsagePricing installs a factory which pins one catalog/settings snapshot
 // for an entire query, rather than looking up a changing price for each row.
 func (s *Store) SetUsagePricing(pin func(context.Context) (UsagePriceFunc, error)) {
-	if pin == nil {
-		s.usagePricing.Store(nil)
-		s.usageRevision.Add(1)
-		return
+	var provider *usagePricingProvider
+	if pin != nil {
+		provider = &usagePricingProvider{pin: pin}
 	}
-	s.usagePricing.Store(&usagePricingProvider{pin: pin})
+	s.usagePricing.Store(provider)
 	s.usageRevision.Add(1)
+	s.invalidateAccountUsageRevisions()
 }
 
 // UsageRevision invalidates local display caches when retained consumption or

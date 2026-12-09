@@ -56,6 +56,54 @@ func TestQuotaViewCacheInvalidatesOnlyTheAccountThatReceivedUsage(t *testing.T) 
 	requireQuotaCachePins(t, pins, 3)
 }
 
+func TestQuotaViewCacheHistoryCleanupInvalidatesUnchangedAccounts(t *testing.T) {
+	f, pins := newQuotaCacheFixture(t)
+	a, b := f.accounts[0], f.accounts[1]
+	f.server.buildQuotaView(t.Context(), a)
+	f.server.buildQuotaView(t.Context(), b)
+	requireQuotaCachePins(t, pins, 2)
+
+	// These accounts were seeded directly in SQL, so neither has a local
+	// settlement revision. Bulk cleanup must still invalidate both views.
+	n, err := f.store.DeleteUsageRecordsBefore(t.Context(), f.now, 100, 1)
+	if err != nil || n == 0 {
+		t.Fatalf("history cleanup: %d, %v", n, err)
+	}
+	for _, account := range []*store.Account{a, b} {
+		got := f.server.buildQuotaView(t.Context(), account)
+		if got.Cost == nil || got.Cost.CostMicros != 0 {
+			t.Fatalf("history cleanup left stale cost for account %d: %+v", account.ID, got.Cost)
+		}
+	}
+	requireQuotaCachePins(t, pins, 4)
+}
+
+func TestQuotaViewCacheEarlierSettlementChangesSharedCoverage(t *testing.T) {
+	f, pins := newQuotaCacheFixture(t)
+	a, b := f.accounts[0], f.accounts[1]
+	if _, err := f.store.ExecContext(t.Context(), "DELETE FROM usage_records WHERE request_id='coverage'"); err != nil {
+		t.Fatal(err)
+	}
+	before := f.server.buildQuotaView(t.Context(), b)
+	if len(before.WindowCosts) != 2 || before.WindowCosts[1].EstimatedTotalUSD != nil {
+		t.Fatalf("weekly window should lack coverage: %+v", before.WindowCosts)
+	}
+	requireQuotaCachePins(t, pins, 1)
+
+	// Another account's earlier settled request makes the retained ledger
+	// reach the weekly boundary. It must invalidate B's window estimate.
+	start := f.now - int64(25*time.Hour/time.Millisecond)
+	seedAccountCost(t, f.store, accountCostSeed{accountID: a.ID, start: start, completed: start + 1,
+		outcome: "succeeded", sent: "sent", cost: ptr(1000000)})
+	after := f.server.buildQuotaView(t.Context(), b)
+	if len(after.WindowCosts) != 2 || after.WindowCosts[1].EstimatedTotalUSD == nil {
+		t.Fatalf("new global coverage was not observed: %+v", after.WindowCosts)
+	}
+	requireQuotaCachePins(t, pins, 2)
+	f.server.buildQuotaView(t.Context(), b)
+	requireQuotaCachePins(t, pins, 2)
+}
+
 func TestQuotaViewCacheSharesViewsWithoutFreezingAccountState(t *testing.T) {
 	f, pins := newQuotaCacheFixture(t)
 	a := f.accounts[0]

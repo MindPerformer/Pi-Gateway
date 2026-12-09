@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"cmp"
 	"context"
 	"math"
 	"slices"
@@ -26,6 +27,13 @@ type quotaDryRun struct {
 func (s *Server) quotaPaidAfterExhaustion(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf int64, calls []quotaConsumedCall) (bool, error) {
 	if len(calls) == 0 {
 		return false, nil
+	}
+	// The indexed snapshot is ordered; the uncached SQL path has no
+	// ordering contract. Do not mutate the caller's slice when sorting it.
+	byTime := func(a, b quotaConsumedCall) int { return cmp.Compare(a.at, b.at) }
+	if !slices.IsSortedFunc(calls, byTime) {
+		calls = slices.Clone(calls)
+		slices.SortFunc(calls, byTime)
 	}
 	windows := []quota.Window{window}
 	if report != nil {
@@ -61,8 +69,7 @@ func (s *Server) quotaPaidAfterExhaustion(ctx context.Context, accountID int64, 
 			points = append(points, store.QuotaReading{At: asOf, ResetAt: current.ResetAt, UsedPercent: current.UsedPercent})
 		}
 		for _, run := range quotaDryRuns(points) {
-			// Calls arrive in timestamp order from AccountUsageSnapshot. Seek
-			// to the dry interval instead of rescanning the whole window for
+			// Seek to the dry interval instead of rescanning the whole window for
 			// every historical exhaustion/refill cycle.
 			start := sort.Search(len(calls), func(i int) bool { return calls[i].at >= run.lastLeft })
 			for i := start; i < len(calls); i++ {

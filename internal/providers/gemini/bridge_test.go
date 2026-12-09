@@ -235,10 +235,9 @@ func TestBridgeFailuresDoNotCompleteOrExposeNativeState(t *testing.T) {
 		"event mismatch":   "event: step.stop\ndata: {\"event_type\":\"interaction.completed\"}\n\n",
 		"mismatched delta": start + bridgeFixtureStep("step.delta", 0, bridgeObj{"type": "thought_signature", "signature": "secret"}),
 		"unknown step":     bridgeFixtureStep("step.stop", 99, nil), "reopened index": start + done + start,
-		"unfinished terminal":    start + bridgeFixtureEnd("completed", nil),
-		"missing signed thought": call + bridgeFixtureStep("step.stop", 1, nil) + bridgeFixtureEnd("requires_action", nil),
-		"bad call JSON":          call + bridgeFixtureStep("step.delta", 1, bridgeObj{"type": "arguments_delta", "arguments": "{"}) + bridgeFixtureStep("step.stop", 1, nil),
-		"missing function call":  bridgeFixtureEnd("requires_action", nil), "native failure": bridgeFixtureEnd("failed", nil),
+		"unfinished terminal":   start + bridgeFixtureEnd("completed", nil),
+		"bad call JSON":         call + bridgeFixtureStep("step.delta", 1, bridgeObj{"type": "arguments_delta", "arguments": "{"}) + bridgeFixtureStep("step.stop", 1, nil),
+		"missing function call": bridgeFixtureEnd("requires_action", nil), "native failure": bridgeFixtureEnd("failed", nil),
 		"upstream error": bridgeFixtureFrame(bridgeObj{"event_type": "error", "error": bridgeObj{"message": "secret fixture content"}}),
 	} {
 		t.Run(name, func(t *testing.T) {

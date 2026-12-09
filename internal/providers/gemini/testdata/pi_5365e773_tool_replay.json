@@ -1,0 +1,44 @@
+{
+  "model": "gemini-4-neon",
+  "store": false,
+  "stream": true,
+  "generation_config": {
+    "thinking_level": "low",
+    "thinking_summaries": "auto"
+  },
+  "input": [
+    {
+      "type": "thought",
+      "signature": "skip_thought_signature_validator"
+    },
+    {
+      "type": "function_call",
+      "id": "a",
+      "name": "read",
+      "arguments": {
+        "path": "a"
+      }
+    },
+    {
+      "type": "function_call",
+      "id": "b",
+      "name": "read",
+      "arguments": {
+        "path": "b"
+      }
+    },
+    {
+      "type": "function_result",
+      "call_id": "b",
+      "name": "read",
+      "result": ""
+    },
+    {
+      "type": "function_result",
+      "call_id": "a",
+      "name": "read",
+      "result": "missing",
+      "is_error": true
+    }
+  ]
+}

@@ -187,6 +187,39 @@ func (s *Store) GetAccountModelCatalogs(ctx context.Context, ids []int64) (map[i
 	return out, nil
 }
 
+// ChatGPTModelIDs returns model ownership, not availability or authorization.
+// It deliberately includes disabled accounts but never reads account credentials.
+// Use the catalog revision to cache it, and the normal account policy to serve a request.
+func (s *Store) ChatGPTModelIDs(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.QueryContext(ctx, `SELECT COALESCE(c.models_json,'[]'),
+		COALESCE(c.fetched_at,0), COALESCE(c.attempted_at,0), COALESCE(c.error,''),
+		a.supplemental_models, COALESCE(c.source_catalogs_json,'{}')
+		FROM accounts a LEFT JOIN account_model_catalog c ON c.account_id=a.id
+		WHERE a.provider='chatgpt'`)
+	if err != nil {
+		return nil, fmt.Errorf("store: read ChatGPT model ownership: %w", err)
+	}
+	defer rows.Close()
+	ids := make(map[string]bool)
+	for rows.Next() {
+		var raw, sourcesRaw, supplementalJSON string
+		var catalog ModelCatalog
+		if err := rows.Scan(&raw, &catalog.FetchedAt, &catalog.AttemptedAt, &catalog.Error, &supplementalJSON, &sourcesRaw); err != nil {
+			return nil, fmt.Errorf("store: scan ChatGPT model ownership: %w", err)
+		}
+		if err := mergeAccountModelCatalogSources(&catalog, raw, sourcesRaw, supplementalJSON); err != nil {
+			return nil, err
+		}
+		for _, model := range catalog.Models {
+			ids[model.ID] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate ChatGPT model ownership: %w", err)
+	}
+	return ids, nil
+}
+
 func readAccountModelCatalogs(rows *sql.Rows, out map[int64]*ModelCatalog) error {
 	for rows.Next() {
 		var id int64

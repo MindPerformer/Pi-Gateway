@@ -198,64 +198,18 @@ func (s *Server) serveWSExchange(ctx context.Context, writer *wsFrameWriter, r *
 	exchangeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	if len(s.providers) > 0 {
-		if ruleErr := s.applyCommonProviderRules(r.WithContext(exchangeCtx), body); ruleErr != nil {
-			_ = writer.writeJSON(exchangeCtx, errorFramePayload(ruleErr))
-			return ruleErr
-		}
-		provider, model, routeErr := s.providerRoute(body)
-		if routeErr != nil {
-			_ = writer.writeJSON(exchangeCtx, errorFramePayload(routeErr))
-			return routeErr
-		}
-		if provider != nil {
-			return provider.serveWS(s, exchangeCtx, writer, r, body, raw, rawIn, model)
-		}
+	key, authErr := s.authenticate(exchangeCtx, r)
+	if authErr != nil {
+		failure := unauthorizedResponses()
+		_ = writer.writeJSON(exchangeCtx, errorFramePayload(failure))
+		return failure
 	}
-	p, apiErr := s.prepare(exchangeCtx, r, raw, "ws")
-	if p != nil && p.Recorder != nil && len(rawIn) > 0 {
-		// Retain the original response.create envelope even when policy blocks it.
-		p.Recorder.OnFrame(capture.DirClientIn, "ws_frame", "response.create", rawIn, nil)
+	provider, in, routeErr := s.routeResponses(r.WithContext(exchangeCtx), key, body, raw, rawIn)
+	if routeErr != nil {
+		_ = writer.writeJSON(exchangeCtx, errorFramePayload(routeErr))
+		return routeErr
 	}
-	if apiErr != nil {
-		s.rejectPreparedWS(ctx, exchangeCtx, writer, p, apiErr)
-		return apiErr
-	}
-
-	outcome := store.OutcomeOK
-	var runErr error
-	defer func() { s.finish(context.WithoutCancel(exchangeCtx), p, outcome, runErr) }()
-
-	req, err := s.newUpstreamRequest(exchangeCtx, p)
-	if err != nil {
-		if canceled := exchangeCtx.Err(); canceled != nil {
-			err = canceled
-		}
-		outcome, runErr = outcomeFor(err, exchangeCtx), err
-		if exchangeCtx.Err() != nil || isDownstreamClosed(err) {
-			return err
-		}
-		frame, _ := json.Marshal(streamErrorPayload(err, p.ResponseHeaders))
-		if werr := writer.write(ctx, frame); werr == nil && p.Recorder != nil {
-			p.Recorder.OnFrame(capture.DirClientOut, "ws_frame", "error", frame, nil)
-		}
-		return err
-	}
-
-	delivery := &wsDelivery{writer: writer, prepared: p, first: true}
-	_, err = s.streamWith429Retry(exchangeCtx, p, req, func(event *upstream.Event) error { return delivery.onEvent(exchangeCtx, event) })
-	if err != nil {
-		outcome, runErr = outcomeFor(err, exchangeCtx), err
-		if exchangeCtx.Err() != nil || isDownstreamClosed(err) || delivery.errorForwarded {
-			return err
-		}
-		frame, _ := json.Marshal(streamErrorPayload(err, p.ResponseHeaders))
-		if werr := writer.write(exchangeCtx, frame); werr == nil && p.Recorder != nil {
-			p.Recorder.OnFrame(capture.DirClientOut, "ws_frame", "error", frame, nil)
-		}
-		return err
-	}
-	return nil
+	return provider.serveWS(s, exchangeCtx, writer, r, in)
 }
 
 // wsFrameWriter serializes all writes on a client connection, including queue
@@ -396,14 +350,14 @@ func (delivery *wsDelivery) onEvent(ctx context.Context, event *upstream.Event) 
 	return nil
 }
 
-func (s *Server) rejectPreparedWS(ctx, exchangeCtx context.Context, writer *wsFrameWriter, p *prepared, apiErr *apiError) {
+func (s *Server) rejectPreparedWS(ctx context.Context, writer *wsFrameWriter, p *prepared, apiErr *apiError) {
 	if p != nil {
 		frame := errorFramePayload(apiErr)
 		if werr := writer.writeJSON(ctx, frame); werr == nil && p.Recorder != nil {
 			encoded, _ := json.Marshal(frame)
 			p.Recorder.OnFrame(capture.DirClientOut, "ws_frame", "error", encoded, frame)
 		}
-		s.finish(context.WithoutCancel(exchangeCtx), p, store.OutcomeError, apiErr)
+		s.finish(context.WithoutCancel(ctx), p, store.OutcomeError, apiErr)
 	} else {
 		_ = writer.writeJSON(ctx, errorFramePayload(apiErr))
 	}

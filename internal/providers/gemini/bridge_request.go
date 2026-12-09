@@ -148,7 +148,7 @@ func BuildRequest(req map[string]any, history []map[string]any) (map[string]any,
 // BuildRequestWithReplay additionally accepts a trusted server-side native item
 // resolver for clients that replay Responses output in their input (no parent
 // response ID). The caller must scope every lookup exactly as it does history.
-// Only real signed native reasoning/function history can continue a tool loop.
+// A tool loop requires verified native output, even when the original call was unsigned.
 func BuildRequestWithReplay(req map[string]any, history []map[string]any, resolve func(map[string]any) (map[string]any, bool)) (map[string]any, error) {
 	m, ok := bridgeSpec(bridgeString(req["model"]))
 	if !ok {

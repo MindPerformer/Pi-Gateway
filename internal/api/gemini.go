@@ -38,25 +38,18 @@ type geminiBackend struct {
 
 const geminiResponsePrefix = "resp_pig_"
 
-func (*geminiBackend) claimsModel(model string) bool { return gemini.HasModel(model) }
-func (*geminiBackend) ownsParent(id string) bool     { return strings.HasPrefix(id, geminiResponsePrefix) }
-func (*geminiBackend) modelIDs() []string            { return gemini.ModelIDs() }
+// Private read-only catalog for dispatch without rebuilding plan metadata.
+var geminiRoutingModels = gemini.ModelIDs()
 
-func geminiError(status int, code, message string) *apiError {
-	typ := "invalid_request_error"
-	if status >= 500 {
-		typ = "server_error"
-	}
-	if status == 429 {
-		typ = "rate_limit_error"
-	}
-	return &apiError{Status: status, Type: typ, Code: code, Message: message}
-}
+func (*geminiBackend) providerID() string              { return gemini.ProviderID }
+func (*geminiBackend) reservesModel(model string) bool { return strings.HasPrefix(model, "gemini-") }
+func (*geminiBackend) ownsParent(id string) bool       { return strings.HasPrefix(id, geminiResponsePrefix) }
+func (*geminiBackend) fixedModelIDs() []string         { return geminiRoutingModels }
 
-func (b *geminiBackend) serveHTTP(s *Server, w http.ResponseWriter, r *http.Request, body map[string]any, raw []byte, model string) {
-	stream := wantsStream(body)
+func (b *geminiBackend) serveHTTP(s *Server, w http.ResponseWriter, r *http.Request, in providerRequest) {
+	stream := wantsStream(in.body)
 	started := false
-	p, response, terminal, runErr := b.runGemini(s, r.Context(), r, body, raw, nil, model, "sse", func(frame []byte) error {
+	p, response, terminal, runErr := b.runGemini(s, r.Context(), r, in, "sse", func(frame []byte) error {
 		if !stream {
 			return nil
 		}
@@ -83,14 +76,14 @@ func (b *geminiBackend) serveHTTP(s *Server, w http.ResponseWriter, r *http.Requ
 	}
 	if !stream && response != nil && r.Context().Err() == nil {
 		if err := writeJSON(captureJSONResponse(w, p.Recorder, "response"), http.StatusOK, response); err != nil {
-			runErr = geminiError(http.StatusBadGateway, "downstream_write_failed", "Could not deliver the Gemini response.")
+			runErr = providerError(http.StatusBadGateway, "downstream_write_failed", "Could not deliver the Gemini response.")
 		}
 	}
 	s.finishGemini(r.Context(), p, runErr)
 }
 
-func (b *geminiBackend) serveWS(s *Server, ctx context.Context, writer *wsFrameWriter, r *http.Request, body map[string]any, raw, rawIn []byte, model string) error {
-	p, _, terminal, runErr := b.runGemini(s, ctx, r, body, raw, rawIn, model, "ws", func(frame []byte) error {
+func (b *geminiBackend) serveWS(s *Server, ctx context.Context, writer *wsFrameWriter, r *http.Request, in providerRequest) error {
+	p, _, terminal, runErr := b.runGemini(s, ctx, r, in, "ws", func(frame []byte) error {
 		return writer.write(ctx, frame)
 	})
 	if runErr != nil && !terminal && ctx.Err() == nil {
@@ -114,16 +107,13 @@ func (s *Server) finishGemini(ctx context.Context, p *prepared, err *apiError) {
 	s.finish(context.WithoutCancel(ctx), p, outcome, reported)
 }
 
-func (b *geminiBackend) runGemini(s *Server, ctx context.Context, r *http.Request, body map[string]any, raw, rawIn []byte, model, clientProtocol string, emit func([]byte) error) (*prepared, map[string]any, bool, *apiError) {
-	key, authErr := s.authenticate(ctx, r)
-	if authErr != nil {
-		return nil, nil, false, geminiError(401, "invalid_api_key", "Invalid or missing API key.")
-	}
+func (b *geminiBackend) runGemini(s *Server, ctx context.Context, r *http.Request, in providerRequest, clientProtocol string, emit func([]byte) error) (*prepared, map[string]any, bool, *apiError) {
+	key, body, raw, rawIn, model := in.key, in.body, in.raw, in.envelope, in.model
 	if !gemini.HasModel(model) {
-		return nil, nil, false, geminiError(400, "continuation_model_mismatch", "A Gemini parent cannot be used with a different provider.")
+		return nil, nil, false, providerError(400, "continuation_model_mismatch", "A Gemini parent cannot be used with a different provider.")
 	}
 	if strings.HasSuffix(r.URL.Path, "/compact") || geminiHasCompaction(body) {
-		return nil, nil, false, geminiError(400, "unsupported_operation", "ChatGPT compaction is not available on Gemini.")
+		return nil, nil, false, providerError(400, "unsupported_operation", "ChatGPT compaction is not available on Gemini.")
 	}
 	publicModel := stringField(body, "model")
 	if publicModel == "" {
@@ -135,7 +125,7 @@ func (b *geminiBackend) runGemini(s *Server, ctx context.Context, r *http.Reques
 		wireIn = rawIn
 	}
 	if err := decodeGeminiJSON(wireIn, &requestBody); err != nil || requestBody == nil {
-		return nil, nil, false, geminiError(400, "invalid_gemini_request", "A Gemini request must be a JSON object.")
+		return nil, nil, false, providerError(400, "invalid_gemini_request", "A Gemini request must be a JSON object.")
 	}
 	if len(rawIn) > 0 {
 		delete(requestBody, "type")
@@ -148,20 +138,20 @@ func (b *geminiBackend) runGemini(s *Server, ctx context.Context, r *http.Reques
 	if parentID != "" {
 		parent, ok := b.sessions.get(parentID, key.ID)
 		if !ok || parent.model != model || decodeGeminiJSON(parent.native, &history) != nil {
-			return nil, nil, false, geminiError(400, "previous_response_not_found", "The Gemini parent is unavailable for this key and model. Restart with complete compatible context.")
+			return nil, nil, false, providerError(400, "previous_response_not_found", "The Gemini parent is unavailable for this key and model. Restart with complete compatible context.")
 		}
 		pinned, subject, parentInstructions = parent.accountID, parent.subject, parent.instructions
 	}
 	replay, replayAccount, replaySubject := b.sessions.replay(requestBody["input"], key.ID, model)
 	if replayAccount < 0 || (pinned != 0 && replayAccount != 0 && (pinned != replayAccount || subject != replaySubject)) {
-		return nil, nil, false, geminiError(400, "continuation_account_mismatch", "Gemini history belongs to different accounts.")
+		return nil, nil, false, providerError(400, "continuation_account_mismatch", "Gemini history belongs to different accounts.")
 	}
 	if pinned == 0 {
 		pinned, subject = replayAccount, replaySubject
 	}
 	persistent, err := gemini.PersistentInstructions(requestBody, parentInstructions)
 	if err != nil {
-		return nil, nil, false, geminiError(400, "invalid_gemini_request", err.Error())
+		return nil, nil, false, providerError(400, "invalid_gemini_request", err.Error())
 	}
 	native, err := gemini.BuildRequestWithReplay(gemini.WithPreviousInstructions(requestBody, parentInstructions), history, func(item map[string]any) (map[string]any, bool) {
 		step, ok := replay[geminiReplayID(item)]
@@ -171,7 +161,7 @@ func (b *geminiBackend) runGemini(s *Server, ctx context.Context, r *http.Reques
 		return gemini.NativeReplayStep(geminiReplayID(item), step), true
 	})
 	if err != nil {
-		return nil, nil, false, geminiError(400, "invalid_gemini_request", err.Error())
+		return nil, nil, false, providerError(400, "invalid_gemini_request", err.Error())
 	}
 
 	p := &prepared{Key: key, ClientBody: body, Transport: "sse", TransportSource: "provider"}
@@ -190,11 +180,11 @@ func (b *geminiBackend) runGemini(s *Server, ctx context.Context, r *http.Reques
 	p.Release = lease
 	account, release, err := b.accounts.Acquire(ctx, key, model, pinned)
 	if err != nil {
-		return p, nil, false, geminiError(503, "gemini_account_unavailable", "No authorized Gemini AI Ultra account is available for this model and key.")
+		return p, nil, false, providerError(503, "gemini_account_unavailable", "No authorized Gemini AI Ultra account is available for this model and key.")
 	}
 	p.Account, p.Release = account, composeRelease(lease, release)
 	if pinned != 0 && (account.ID != pinned || account.AccountID != subject) {
-		return p, nil, false, geminiError(400, "continuation_account_mismatch", "The Gemini parent belongs to a different account.")
+		return p, nil, false, providerError(400, "continuation_account_mismatch", "The Gemini parent belongs to a different account.")
 	}
 	if p.Recorder != nil {
 		p.Recorder.SetRoute(account.ID, account.Name, model, "", "sse")
@@ -204,7 +194,7 @@ func (b *geminiBackend) runGemini(s *Server, ctx context.Context, r *http.Reques
 		"model": model, "original_model": publicModel}
 	engine, version, loadErr := s.ruleService.LoadScope(ctx, gemini.ProviderID)
 	if loadErr != nil {
-		return p, nil, false, geminiError(500, "rules_unavailable", "Could not load Gemini rules.")
+		return p, nil, false, providerError(500, "rules_unavailable", "Could not load Gemini rules.")
 	}
 	p.RuleEngine, p.RuleVersion = engine, version
 	native, ruleErr := s.applyGeminiRequestRules(ctx, p, native, model)
@@ -213,7 +203,7 @@ func (b *geminiBackend) runGemini(s *Server, ctx context.Context, r *http.Reques
 	}
 	payload, err := json.Marshal(native)
 	if err != nil {
-		return p, nil, false, geminiError(500, "gemini_encode_error", "Could not encode the Gemini request.")
+		return p, nil, false, providerError(500, "gemini_encode_error", "Could not encode the Gemini request.")
 	}
 	p.Usage = s.newUsageTracker(key, account, model, clientProtocol, "sse", "", "")
 	p.Usage.requestKind = store.RequestKindGeminiSubscription
@@ -223,11 +213,11 @@ func (b *geminiBackend) runGemini(s *Server, ctx context.Context, r *http.Reques
 	s.startUsage(ctx, p.Usage)
 	bearer, identity, err := b.accounts.Authorize(ctx, account)
 	if err != nil || bearer == "" || identity == "" {
-		return p, nil, false, geminiError(503, "gemini_auth_unavailable", "Gemini authorization is unavailable. Check the approved client and reconnect the account if needed.")
+		return p, nil, false, providerError(503, "gemini_auth_unavailable", "Gemini authorization is unavailable. Check the approved client and reconnect the account if needed.")
 	}
 	client, err := b.client(account.ProxyURL)
 	if err != nil {
-		return p, nil, false, geminiError(502, "gemini_transport_error", "Could not initialize the Gemini transport.")
+		return p, nil, false, providerError(502, "gemini_transport_error", "Could not initialize the Gemini transport.")
 	}
 	// Never forward Google credentials to redirected endpoints.
 	lockedClient := *client
@@ -243,7 +233,7 @@ func (b *geminiBackend) runGemini(s *Server, ctx context.Context, r *http.Reques
 	}
 	req, err := http.NewRequestWithContext(upCtx, http.MethodPost, b.endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return p, nil, false, geminiError(500, "gemini_transport_error", "Could not create the Gemini request.")
+		return p, nil, false, providerError(500, "gemini_transport_error", "Could not create the Gemini request.")
 	}
 	req.Header.Set("Authorization", "Bearer "+bearer)
 	req.Header.Set("User-Agent", identity)
@@ -261,7 +251,7 @@ func (b *geminiBackend) runGemini(s *Server, ctx context.Context, r *http.Reques
 		headerTimer.Stop()
 	}
 	if err != nil {
-		return p, nil, false, geminiError(502, "gemini_transport_error", "Gemini did not return a response.")
+		return p, nil, false, providerError(502, "gemini_transport_error", "Gemini did not return a response.")
 	}
 	defer resp.Body.Close()
 	sink.OnResponseHeaders(resp.StatusCode, resp.Header)
@@ -287,7 +277,7 @@ func (b *geminiBackend) runGemini(s *Server, ctx context.Context, r *http.Reques
 		if out, ok := res.Body.(map[string]any); ok {
 			return out, nil
 		}
-		return nil, geminiError(400, "gemini_rule_error", "Gemini rules must produce a JSON object.")
+		return nil, providerError(400, "gemini_rule_error", "Gemini rules must produce a JSON object.")
 	}
 	terminal := false
 	wantsReasoningRef := geminiWantsReasoningRef(body)
@@ -312,9 +302,9 @@ func (b *geminiBackend) runGemini(s *Server, ctx context.Context, r *http.Reques
 		p.Usage.noteUsage(upstream.ExtractUsage(event))
 		switch typ {
 		case upstream.EventResponseFailed:
-			logicalErr = geminiError(502, "gemini_generation_failed", "Gemini reported a failed generation.")
+			logicalErr = providerError(502, "gemini_generation_failed", "Gemini reported a failed generation.")
 		case upstream.EventResponseIncomplete:
-			logicalErr = geminiError(502, "gemini_generation_incomplete", "Gemini returned an incomplete generation.")
+			logicalErr = providerError(502, "gemini_generation_incomplete", "Gemini returned an incomplete generation.")
 		}
 		if typ == upstream.EventResponseCompleted && ctx.Err() == nil {
 			b.rememberGeminiTurn(decoder, id, native, key, account, model, persistent)
@@ -340,7 +330,7 @@ func (b *geminiBackend) runGemini(s *Server, ctx context.Context, r *http.Reques
 		if logicalErr != nil && terminal {
 			return p, response, true, logicalErr
 		}
-		return p, nil, terminal, geminiError(502, "gemini_stream_interrupted", "Gemini stream did not deliver a complete terminal event.")
+		return p, nil, terminal, providerError(502, "gemini_stream_interrupted", "Gemini stream did not deliver a complete terminal event.")
 	}
 	if logicalErr != nil {
 		return p, response, terminal, logicalErr
@@ -379,21 +369,21 @@ func geminiUpstreamError(resp *http.Response) *apiError {
 	var out *apiError
 	switch {
 	case (status == 400 || status == 429) && (strings.Contains(msg, "limit: 0") || strings.Contains(msg, "not supported for per-user quota")):
-		out = geminiError(429, "gemini_model_not_on_plan", "This model is not available on the AI Ultra plan.")
+		out = providerError(429, "gemini_model_not_on_plan", "This model is not available on the AI Ultra plan.")
 	case status == 429 && (strings.Contains(msg, "allowance") || strings.Contains(msg, "per month") || strings.Contains(msg, "per day") || wait >= 300):
-		out = geminiError(429, "gemini_allowance_exhausted", "The AI Ultra plan allowance is exhausted.")
+		out = providerError(429, "gemini_allowance_exhausted", "The AI Ultra plan allowance is exhausted.")
 	case status == 429:
-		out = geminiError(429, "gemini_rate_limited", "Gemini temporarily rate-limited this request.")
+		out = providerError(429, "gemini_rate_limited", "Gemini temporarily rate-limited this request.")
 	case status == 401 || (status == 403 && (strings.Contains(msg, "access_token_scope_insufficient") || strings.Contains(msg, "insufficient authentication scope"))):
-		out = geminiError(status, "gemini_reauthorization_required", "Reconnect the Gemini account to restore authorization.")
+		out = providerError(status, "gemini_reauthorization_required", "Reconnect the Gemini account to restore authorization.")
 	case status == 403 && (strings.Contains(msg, "service_disabled") || strings.Contains(msg, "oauth client is not authorized")):
-		out = geminiError(403, "gemini_client_not_approved", "The configured OAuth client is not enabled for AI Ultra.")
+		out = providerError(403, "gemini_client_not_approved", "The configured OAuth client is not enabled for AI Ultra.")
 	case status == 402 || status == 403:
-		out = geminiError(status, "gemini_plan_access_denied", "This account does not have access to the Google AI Ultra plan.")
+		out = providerError(status, "gemini_plan_access_denied", "This account does not have access to the Google AI Ultra plan.")
 	case status == 400:
-		out = geminiError(400, "gemini_request_rejected", "Google rejected the Gemini request.")
+		out = providerError(400, "gemini_request_rejected", "Google rejected the Gemini request.")
 	default:
-		out = geminiError(502, "gemini_upstream_error", "Gemini could not complete the request.")
+		out = providerError(502, "gemini_upstream_error", "Gemini could not complete the request.")
 	}
 	out.ResponseHeaders = safeRetryHeaders(resp.Header)
 	return out
@@ -434,17 +424,17 @@ func (s *Server) applyGeminiRequestRules(ctx context.Context, p *prepared, nativ
 	}
 	res, err := p.RuleEngine.Apply(ctx, rules.PhaseRequest, &rules.Input{Body: native, Model: model, Context: p.RuleContext})
 	if err != nil {
-		return nil, geminiError(400, "gemini_rule_error", "A Gemini rule could not be applied.")
+		return nil, providerError(400, "gemini_rule_error", "A Gemini rule could not be applied.")
 	}
 	if res.Blocked {
-		return nil, geminiError(res.Status, "blocked_by_rule", res.Reason)
+		return nil, providerError(res.Status, "blocked_by_rule", res.Reason)
 	}
 	if p.Recorder != nil {
 		p.recordRuleResult(res, "", "", nil)
 	}
 	shaped, ok := res.Body.(map[string]any)
 	if !ok {
-		return nil, geminiError(400, "gemini_rule_error", "Gemini rules must produce a JSON object.")
+		return nil, providerError(400, "gemini_rule_error", "Gemini rules must produce a JSON object.")
 	}
 	// Protocol and replay items stay authoritative after configurable options.
 	for _, k := range []string{"model", "store", "stream", "input"} {
@@ -453,14 +443,14 @@ func (s *Server) applyGeminiRequestRules(ctx context.Context, p *prepared, nativ
 	if generation, ok := shaped["generation_config"].(map[string]any); ok {
 		if level := stringField(generation, "thinking_level"); level != "" {
 			if !gemini.SupportedThinkingLevel(model, level) {
-				return nil, geminiError(400, "gemini_rule_option_unsupported", "A rule selected a thinking level this Gemini model does not support.")
+				return nil, providerError(400, "gemini_rule_option_unsupported", "A rule selected a thinking level this Gemini model does not support.")
 			}
 		}
 	}
 	return shaped, nil
 }
 
-func (b *geminiBackend) visibleModels(ctx context.Context, key *store.APIKey) ([]store.CatalogModel, error) {
+func (b *geminiBackend) visibleModels(ctx context.Context, _ *Server, key *store.APIKey) ([]store.CatalogModel, error) {
 	var out []store.CatalogModel
 	accounts, err := b.accounts.Eligible(ctx, key)
 	if err != nil {

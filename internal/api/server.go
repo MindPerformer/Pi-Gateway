@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"sort"
 	"strings"
 	"time"
 
@@ -86,7 +85,7 @@ func New(opts Options) *Server {
 		opts.WSConnectionMaxAge = time.Hour
 	}
 	shutdownCtx, shutdownStop := context.WithCancel(context.Background())
-	var providers []responsesAdapter
+	providers := []responsesAdapter{&chatGPTBackend{}}
 	if opts.GeminiAccounts != nil && opts.GeminiHTTPClient != nil {
 		providers = append(providers, &geminiBackend{accounts: opts.GeminiAccounts, client: opts.GeminiHTTPClient, endpoint: gemini.Endpoint})
 	}
@@ -170,29 +169,16 @@ type prepared struct {
 	RawRequestBody []byte
 }
 
-// prepare pins the rule snapshot before admission and retains diagnostic state
-// for every later early return, including requests which never select an account.
-func (s *Server) prepare(ctx context.Context, r *http.Request, rawBody []byte, clientTransport string, decoded ...map[string]any) (*prepared, *apiError) {
-	key, err := s.authenticate(ctx, r)
-	if err != nil {
-		return nil, &apiError{Status: http.StatusUnauthorized, Message: "invalid or missing API key", Type: "invalid_request_error"}
-	}
-	var clientBody map[string]any
-	if len(decoded) != 0 && decoded[0] != nil {
-		clientBody = decoded[0]
-	} else {
-		var bodyErr *apiError
-		clientBody, bodyErr = decodeClientBody(rawBody)
-		if bodyErr != nil {
-			return nil, bodyErr
-		}
-	}
+// prepareChatGPT pins the ChatGPT rule snapshot and preserves its original
+// continuation, account, compaction, capture and transport admission sequence.
+func (s *Server) prepareChatGPT(ctx context.Context, r *http.Request, in providerRequest, clientTransport string) (*prepared, *apiError) {
+	key, rawBody, clientBody := in.key, in.raw, in.body
 	compactDirect := strings.HasSuffix(r.URL.Path, "/responses/compact")
 	compact, compactErr := detectCompaction(clientBody, compactDirect)
 	if compactErr != nil {
 		return nil, compactErr
 	}
-	rt := s.settings.Get()
+	rt := in.chatGPTSettings()
 	// A per-request trace ID must not replace an explicit stable session hint,
 	// otherwise HTTP callers create a new upstream WebSocket on every turn.
 	headerHints := []string{r.Header.Get("session-id"), r.Header.Get("session_id"), r.Header.Get("x-session-id"), r.Header.Get("x-client-request-id")}
@@ -221,6 +207,7 @@ func (s *Server) prepare(ctx context.Context, r *http.Request, rawBody []byte, c
 	}
 	if rt.CaptureEnabled {
 		p.Recorder = s.newRecorder(key, nil, clientTransport, "", built)
+		p.Recorder.SetProvider(store.ChatGPTProvider)
 		p.Recorder.OnClientRequest(r.Header, rawBody)
 	}
 	if err := s.normalizePrepared(ctx, p, normalizeBody, rt, promptCacheKey); err != nil {
@@ -235,6 +222,9 @@ func (s *Server) prepare(ctx context.Context, r *http.Request, rawBody []byte, c
 		return p, apiErr
 	}
 	if err := p.shapePrepared(ctx); err != nil {
+		return p, err
+	}
+	if err := s.allowChatGPTRewrite(in.model, p.Built.Model); err != nil {
 		return p, err
 	}
 	if err := s.resolvePreparedContinuation(ctx, p); err != nil {
@@ -814,11 +804,6 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		writeError(w, &apiError{Status: http.StatusUnauthorized, Message: "invalid or missing API key", Type: "invalid_request_error"})
 		return
 	}
-	candidates, err := s.store.EligibleAccountsForKey(r.Context(), key)
-	if err != nil {
-		writeError(w, &apiError{Status: http.StatusInternalServerError, Message: "could not load the account model scope", Type: "server_error"})
-		return
-	}
 	query, queryErr := url.ParseQuery(r.URL.RawQuery)
 	clientVersion := query.Get("client_version")
 	if queryErr != nil || len(query["client_version"]) > 1 || !validModelClientVersion(clientVersion) {
@@ -826,39 +811,11 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	codexMode := clientVersion != ""
-	// Account selection order is independent of database row order or scheduling
-	// priority. Real upstream entries win over manual defaults; same-source
-	// duplicates are deterministic by account ID and only fill absent metadata.
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
-	available := map[string]store.CatalogModel{}
-	observed := map[string]bool{}
-	accountIDs := modelCatalogAccountIDs(candidates)
-	// Neither current permissions nor final key-filtered responses are cached.
-	restrictions, policyErr := s.store.DisabledModelsForAccounts(r.Context(), accountIDs, key)
-	if policyErr != nil {
-		writeError(w, &apiError{Status: http.StatusInternalServerError, Message: "could not load model restrictions", Type: "server_error"})
+	data, catalogErr := s.providerModelEntries(r.Context(), key, s.settings.Get().ModelMappings, codexMode)
+	if catalogErr != nil {
+		writeError(w, catalogErr)
 		return
 	}
-	catalogs, loadErr := s.loadModelCatalogs(r.Context(), accountIDs)
-	if loadErr != nil {
-		writeError(w, &apiError{Status: http.StatusInternalServerError, Message: "could not load an account model catalog", Type: "server_error"})
-		return
-	}
-	mergeVisibleCatalogs(accountIDs, restrictions, catalogs, available, observed)
-	// Resolve mappings once, exactly as piwire.BuildRequest does. Even a native
-	// model name must be omitted if configuration remaps it to a blocked target.
-	mappings := s.settings.Get().ModelMappings
-	if err := s.mergeProviderCatalog(r.Context(), key, available, observed); err != nil {
-		writeError(w, &apiError{Status: http.StatusInternalServerError, Message: "could not load provider models", Type: "server_error"})
-		return
-	}
-	observeModelAliases(mappings, observed)
-	ids := make([]string, 0, len(observed))
-	for id := range observed {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	data := visibleModelEntries(ids, mappings, available, codexMode)
 	if len(data) == 0 {
 		w.Header().Set("X-Model-Catalog-Status", "empty")
 	} else {
@@ -1144,7 +1101,7 @@ func modelCatalogAccountIDs(candidates []*store.Account) []int64 {
 	return accountIDs
 }
 
-func mergeVisibleCatalogs(accountIDs []int64, restrictions map[int64][]string, catalogs map[int64][]store.CatalogModel, available map[string]store.CatalogModel, observed map[string]bool) {
+func mergeVisibleCatalogs(accountIDs []int64, restrictions map[int64][]string, catalogs map[int64][]store.CatalogModel, available map[string]store.CatalogModel) {
 	for _, accountID := range accountIDs {
 		disabled := restrictions[accountID]
 		blocked := make(map[string]bool, len(disabled))
@@ -1156,7 +1113,6 @@ func mergeVisibleCatalogs(accountIDs []int64, restrictions map[int64][]string, c
 			if id == "" {
 				continue
 			}
-			observed[id] = true
 			if blocked[id] {
 				continue
 			}
@@ -1181,26 +1137,4 @@ func (p *prepared) recordCompactionShape(beforeShape []byte) {
 		}
 		p.recordGatewayDifference("compaction", name, beforeShape, built.JSON)
 	}
-}
-
-func observeModelAliases(mappings map[string]string, observed map[string]bool) {
-	for alias := range mappings {
-		if strings.TrimSpace(alias) != "" {
-			observed[alias] = true
-		}
-	}
-}
-
-func visibleModelEntries(ids []string, mappings map[string]string, available map[string]store.CatalogModel, codexMode bool) []map[string]json.RawMessage {
-	data := make([]map[string]json.RawMessage, 0, len(ids))
-	for _, id := range ids {
-		target := id
-		if mapped, ok := mappings[id]; ok && mapped != "" {
-			target = mapped
-		}
-		if model, ok := available[target]; ok {
-			data = append(data, publicModelEntry(model, id, codexMode))
-		}
-	}
-	return data
 }

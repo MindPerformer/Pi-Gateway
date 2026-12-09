@@ -17,12 +17,8 @@ import (
 	"pi-gateway/internal/upstream"
 )
 
-// handleResponsesHTTP serves POST /v1/responses.
-//
-// With stream:true (the default for these clients) the upstream event stream is
-// relayed as SSE frames built from "data:" lines only, which is what the ChatGPT
-// backend emits and what Pi's parser consumes. With stream:false the terminal
-// event's response object is returned as a single JSON body.
+// handleResponsesHTTP authenticates, reads one public Responses request and
+// delegates its HTTP/SSE or aggregate reply to exactly one native provider.
 func (s *Server) handleResponsesHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
@@ -32,57 +28,22 @@ func (s *Server) handleResponsesHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var decoded map[string]any
-	if len(s.providers) > 0 {
-		if body, decodeErr := decodeClientBody(rawBody); decodeErr == nil {
-			decoded = body
-			if ruleErr := s.applyCommonProviderRules(r, body); ruleErr != nil {
-				writeError(w, ruleErr)
-				return
-			}
-			provider, model, routeErr := s.providerRoute(body)
-			if routeErr != nil {
-				writeError(w, routeErr)
-				return
-			}
-			if provider != nil {
-				provider.serveHTTP(s, w, r, body, rawBody, model)
-				return
-			}
-		}
-	}
-	p, apiErr := s.prepare(ctx, r, rawBody, "sse", decoded)
-	if apiErr != nil {
-		if p != nil {
-			writeError(captureJSONResponse(w, p.Recorder, "error"), apiErr)
-			s.finish(context.WithoutCancel(ctx), p, outcomeFor(apiErr, ctx), apiErr)
-		} else {
-			writeError(w, apiErr)
-		}
+	key, authErr := s.authenticate(ctx, r)
+	if authErr != nil {
+		writeError(w, unauthorizedResponses())
 		return
 	}
-
-	outcome := store.OutcomeOK
-	var runErr error
-	defer func() { s.finish(context.WithoutCancel(ctx), p, outcome, runErr) }()
-
-	req, err := s.newUpstreamRequest(ctx, p)
-	if err != nil {
-		if canceled := ctx.Err(); canceled != nil {
-			err = canceled
-		}
-		outcome, runErr = outcomeFor(err, ctx), err
-		if ctx.Err() == nil && !isDownstreamClosed(err) {
-			writeError(captureJSONResponse(w, p.Recorder, "error"), errorFromUpstream(err))
-		}
+	body, decodeErr := decodeClientBody(rawBody)
+	if decodeErr != nil {
+		writeError(w, decodeErr)
 		return
 	}
-
-	if p.WantsStream {
-		outcome, runErr = s.serveSSE(w, ctx, p, req)
+	provider, in, routeErr := s.routeResponses(r, key, body, rawBody, nil)
+	if routeErr != nil {
+		writeError(w, routeErr)
 		return
 	}
-	outcome, runErr = s.serveAggregated(w, ctx, p, req)
+	provider.serveHTTP(s, w, r, in)
 }
 
 // newUpstreamRequest refreshes the account token and assembles the Pi-shaped

@@ -10,6 +10,15 @@ import (
 	"strings"
 )
 
+// unsignedNativeCall is private cache metadata set exclusively by OutputSteps.
+// It distinguishes a call Google actually returned unsigned from a client that
+// left a genuine signed thought out of its replay.
+const unsignedNativeCall = "_pi_unsigned_native_call"
+
+// Google-defined compatibility value used by Pi's google-interactions adapter.
+// Used only to replay a verified unsigned call, not to authenticate anything.
+const unsignedThoughtSignature = "skip_thought_signature_validator"
+
 type bridgeTranscript struct {
 	steps        []bridgeObj
 	instructions []string
@@ -39,17 +48,33 @@ func (t *bridgeTranscript) instruct(text string) {
 	}
 }
 func (t *bridgeTranscript) appendStep(step bridgeObj) error {
-	switch bridgeString(step["type"]) {
+	typ := bridgeString(step["type"])
+	// Once results start, complete this parallel batch before accepting
+	// another model turn, even if all its individual IDs are genuine.
+	if len(t.pending) > 0 && t.steps[len(t.steps)-1]["type"] == "function_result" && typ != "function_result" {
+		return errors.New("finish pending Gemini function results before the next conversation step")
+	}
+	switch typ {
 	case "thought":
-		t.signed = t.signed || bridgeString(step["signature"]) != ""
+		sig := bridgeString(step["signature"])
+		if sig == "" && step["summary"] == nil {
+			return nil // Pi drops empty unsigned reasoning blocks.
+		}
+		t.signed = t.signed || sig != ""
 	case "function_call":
 		id, name := bridgeString(step["id"]), bridgeString(step["name"])
-		if !t.signed {
-			return errors.New("Gemini tool replay requires the original signed thought for this turn")
-		}
 		if id == "" || name == "" || t.seen[id] || bridgeMap(step["arguments"]) == nil {
 			return errors.New("invalid or duplicate Gemini function call")
 		}
+		if !t.signed {
+			if step[unsignedNativeCall] != true {
+				return errors.New("Gemini tool replay requires the original signed thought for this turn")
+			}
+			t.steps = append(t.steps, bridgeObj{"type": "thought", "signature": unsignedThoughtSignature})
+			t.signed = true
+		}
+		// Project the native shape, never the cache marker or a public item ID.
+		step = bridgeObj{"type": "function_call", "id": id, "name": name, "arguments": step["arguments"]}
 		t.seen[id] = true
 		t.pending[id] = name
 	case "function_result":
@@ -67,10 +92,39 @@ func (t *bridgeTranscript) appendStep(step bridgeObj) error {
 		t.signed = false
 		t.replayTurn, t.replayIndex, t.replaySigned = "", -1, false
 	case "model_output":
+		return t.appendModelOutput(step["content"])
 	default:
 		return errors.New("unsupported Gemini history step")
 	}
 	t.steps = append(t.steps, step)
+	return nil
+}
+
+// Pi skips empty assistant text and collects adjacent text blocks in a single
+// model_output; thoughts, tool calls and user steps retain their positions.
+// Store only our own slice so normalizing cannot mutate retained history.
+func (t *bridgeTranscript) appendModelOutput(raw any) error {
+	parts, ok := bridgeList(raw)
+	if !ok {
+		return errors.New("invalid Gemini model output content")
+	}
+	for _, rawPart := range parts {
+		part := bridgeMap(rawPart)
+		text, ok := part["text"].(string)
+		if part["type"] != "text" || !ok {
+			return errors.New("invalid Gemini model output text")
+		}
+		if text == "" {
+			continue
+		}
+		last := len(t.steps) - 1
+		if last < 0 || t.steps[last]["type"] != "model_output" {
+			t.steps = append(t.steps, bridgeObj{"type": "model_output", "content": []bridgeObj{}})
+			last++
+		}
+		out := t.steps[last]
+		out["content"] = append(out["content"].([]bridgeObj), bridgeObj{"type": "text", "text": text})
+	}
 	return nil
 }
 
@@ -117,7 +171,7 @@ func (t *bridgeTranscript) checkReplayOrigin(item, step bridgeObj, typ string) (
 	if typ == "reasoning" && bridgeString(step["signature"]) != "" {
 		t.replaySigned = true
 	}
-	if typ == "function_call" && !t.replaySigned {
+	if typ == "function_call" && !t.replaySigned && step[unsignedNativeCall] != true {
 		return nil, errors.New("the original signed reasoning must precede the replayed Gemini tool call")
 	}
 	return step, nil
@@ -145,7 +199,19 @@ func (t *bridgeTranscript) add(item any) error {
 		if err != nil {
 			return err
 		}
-		return t.appendStep(bridgeObj{"type": "function_result", "call_id": id, "name": name, "result": value})
+		step := bridgeObj{"type": "function_result", "call_id": id, "name": name, "result": value}
+		// Optional gateway extension. Some Responses clients send only
+		// output text; never infer execution failure from its contents.
+		if flag, present := m["is_error"]; present {
+			failed, ok := flag.(bool)
+			if !ok {
+				return errors.New("function_call_output.is_error must be a boolean")
+			}
+			if failed {
+				step["is_error"] = true
+			}
+		}
+		return t.appendStep(step)
 	case "reasoning", "function_call":
 		if status := m["status"]; status != nil && status != "completed" {
 			return errors.New("incomplete Gemini output cannot be replayed as a completed turn")
@@ -195,6 +261,9 @@ func (t *bridgeTranscript) appendMessage(role string, raw any) {
 		t.err = err
 		return
 	}
+	if len(p) == 0 {
+		return
+	}
 	if role == "system" || role == "developer" {
 		t.instruct(bridgeInstructionText(p))
 		return
@@ -211,8 +280,8 @@ func bridgeContent(raw any, allowImage bool) ([]bridgeObj, error) {
 		return []bridgeObj{{"type": "text", "text": s}}, nil
 	}
 	items, ok := bridgeList(raw)
-	if !ok || len(items) == 0 {
-		return nil, errors.New("content must be text or a nonempty content array")
+	if !ok {
+		return nil, errors.New("content must be text or a content array")
 	}
 	parts := make([]bridgeObj, 0, len(items))
 	for _, v := range items {

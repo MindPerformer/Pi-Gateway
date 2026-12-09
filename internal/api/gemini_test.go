@@ -73,13 +73,17 @@ func TestGeminiResponsesRouteKeepsNativeThinkingAndNeverFallsBack(t *testing.T) 
 			`{"event_type":"step.stop","index":1}`,
 			`{"event_type":"interaction.completed","interaction":{"id":"google_id","status":"requires_action","usage":{"total_input_tokens":10,"total_output_tokens":6,"total_cached_tokens":3,"total_thought_tokens":2,"total_tokens":18}}}`,
 		}
-		if steps, _ := body["input"].([]any); len(steps) > 1 {
+		steps, _ := body["input"].([]any)
+		if len(steps) > 1 {
 			events = []string{
 				`{"event_type":"step.start","index":0,"step":{"type":"model_output"}}`,
 				`{"event_type":"step.delta","index":0,"delta":{"type":"text","text":"Found it."}}`,
 				`{"event_type":"step.stop","index":0}`,
 				`{"event_type":"interaction.completed","interaction":{"id":"google_id_2","status":"completed"}}`,
 			}
+		}
+		if strings.Contains(string(encoded), "unsigned native fixture") && len(steps) == 1 {
+			events = events[4:] // Google can omit a thought step for an actual tool call.
 		}
 		for _, event := range events {
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", event)
@@ -89,11 +93,20 @@ func TestGeminiResponsesRouteKeepsNativeThinkingAndNeverFallsBack(t *testing.T) 
 	accounts := &fixtureGeminiAccounts{account: &store.Account{ID: 53, Name: "Gemini fixture", AccountID: "fixture-subject", Enabled: true}}
 	accounts.enabled.Store(true)
 	h.baseConfig.Upstream.RequestTimeoutSeconds = 1
-	h.dataPlane.providers = []responsesAdapter{&geminiBackend{accounts: accounts, client: func(string) (*http.Client, error) { return upstream.Client(), nil }, endpoint: upstream.URL}}
+	h.dataPlane.providers = append(h.dataPlane.providers, &geminiBackend{accounts: accounts, client: func(string) (*http.Client, error) { return upstream.Client(), nil }, endpoint: upstream.URL})
 	model := "gemini-4-neon"
 	developer := map[string]any{"type": "message", "role": "developer", "content": "Remember this developer instruction."}
 	user := map[string]any{"type": "message", "role": "user", "content": "Look this up"}
-	status, payload := gatewayHTTP(t, h, map[string]any{"model": model, "input": []any{developer, user}, "instructions": "Only for the first turn.", "stream": false, "reasoning": map[string]any{"effort": "high"}, "include": []string{"reasoning.encrypted_content"}}, nil)
+	status, payload := gatewayHTTP(t, h, map[string]any{
+		"model": model, "input": []any{developer, user}, "instructions": "Only for the first turn.",
+		"stream": false, "reasoning": map[string]any{"effort": "high"},
+		"include": []string{"reasoning.encrypted_content"}, "store": true,
+		"prompt_cache_key": "downstream-only", "client_metadata": map[string]any{"turn": "downstream-only"},
+		"parallel_tool_calls": true, "tools": []any{map[string]any{
+			"type": "function", "name": "lookup", "description": "lookup",
+			"parameters": map[string]any{"type": "object"}, "strict": false,
+		}},
+	}, nil)
 	if status != http.StatusOK {
 		t.Fatalf("initial response: %d %s", status, payload)
 	}
@@ -106,16 +119,40 @@ func TestGeminiResponsesRouteKeepsNativeThinkingAndNeverFallsBack(t *testing.T) 
 		t.Fatalf("bad translated response: %s", payload)
 	}
 	native := <-turns
-	if native["model"] != model || native["store"] != false || native["stream"] != true || native["previous_response_id"] != nil {
+	if native["model"] != model || native["store"] != false || native["stream"] != true {
 		t.Fatalf("bad native request: %#v", native)
 	}
-	found := map[string]any{"type": "function_call_output", "call_id": "call_lookup", "output": "found"}
+	for k := range native {
+		switch k {
+		case "model", "store", "stream", "system_instruction", "tools", "generation_config", "input":
+		default:
+			t.Fatalf("non-Pi request field reached Gemini: %s", k)
+		}
+	}
+	tool := native["tools"].([]any)[0].(map[string]any)
+	if len(tool) != 4 || tool["type"] != "function" || tool["name"] != "lookup" || tool["description"] != "lookup" || tool["parameters"] == nil {
+		t.Fatalf("non-Pi function declaration on the Gemini wire: %#v", tool)
+	}
+	generation := native["generation_config"].(map[string]any)
+	if len(generation) != 2 || generation["thinking_level"] != "high" || generation["thinking_summaries"] != "auto" {
+		t.Fatalf("unexpected Gemini generation config: %#v", generation)
+	}
+	found := map[string]any{"type": "function_call_output", "call_id": "call_lookup", "output": "lookup failed", "is_error": true}
 	status, payload = gatewayHTTP(t, h, map[string]any{"model": model, "previous_response_id": parent, "input": []any{found}, "stream": false}, nil)
 	if status != 200 || !strings.Contains(string(payload), "Found it.") {
 		t.Fatalf("continued response: %d %s", status, payload)
 	}
 	native = <-turns
 	asJSON, _ := json.Marshal(native)
+	steps, ok := native["input"].([]any)
+	if !ok || len(steps) < 2 {
+		t.Fatalf("missing native tool transcript: %#v", native)
+	}
+	result, _ := steps[len(steps)-1].(map[string]any)
+	if len(result) != 5 || result["type"] != "function_result" || result["name"] != "lookup" ||
+		result["call_id"] != "call_lookup" || result["result"] != "lookup failed" || result["is_error"] != true {
+		t.Fatalf("wrong Pi-style failed function_result on the upstream wire: %#v", result)
+	}
 	if native["system_instruction"] != "Remember this developer instruction." {
 		t.Fatalf("Responses continuation lost role instructions or retained top-level instructions: %v", native["system_instruction"])
 	}
@@ -167,6 +204,32 @@ func TestGeminiResponsesRouteKeepsNativeThinkingAndNeverFallsBack(t *testing.T) 
 		t.Fatalf("Gemini body incorrectly inherited header deadline: %d %s", status, payload)
 	}
 	<-turns
+	status, payload = gatewayHTTP(t, h, map[string]any{"model": model, "input": "unsigned native fixture", "stream": false}, nil)
+	if status != 200 || strings.Contains(string(payload), "skip_thought_signature_validator") {
+		t.Fatalf("bad first unsigned response: %d %s", status, payload)
+	}
+	var unsigned map[string]any
+	if err := json.Unmarshal(payload, &unsigned); err != nil {
+		t.Fatal(err)
+	}
+	<-turns
+	status, payload = gatewayHTTP(t, h, map[string]any{
+		"model": model, "previous_response_id": unsigned["id"], "input": []any{found}, "stream": false,
+	}, nil)
+	if status != 200 || !strings.Contains(string(payload), "Found it.") {
+		t.Fatalf("trusted unsigned tool continuation: %d %s", status, payload)
+	}
+	native = <-turns
+	steps = native["input"].([]any)
+	if len(steps) != 4 {
+		t.Fatalf("unexpected unsigned native transcript: %#v", steps)
+	}
+	thought := steps[1].(map[string]any)
+	call := steps[2].(map[string]any)
+	if len(thought) != 2 || thought["type"] != "thought" || thought["signature"] != "skip_thought_signature_validator" ||
+		call["type"] != "function_call" || call["id"] != "call_lookup" {
+		t.Fatalf("missing scoped Pi-style unsigned call compatibility: %#v", steps)
+	}
 	accounts.enabled.Store(false)
 	status, payload = gatewayHTTP(t, h, map[string]any{"model": model, "input": "test", "stream": false}, nil)
 	if status != 503 || !strings.Contains(string(payload), "gemini_account_unavailable") || chatCalls.Load() != 0 {

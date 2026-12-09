@@ -14,6 +14,9 @@ import (
 // policies for the summary model before a second request, and account for the
 // actual model used rather than the client's native compaction model.
 func (s *Server) prepareSummaryModel(ctx context.Context, p *prepared, model string) error {
+	if denied := s.allowChatGPTRewrite(p.Built.Model, model); denied != nil {
+		return &upstream.FailureError{Status: denied.Status, Code: denied.Code, Message: denied.Message, OperationDenied: true}
+	}
 	denied, err := s.store.DisabledModelsForAccount(ctx, p.Account.ID, p.Key)
 	if err != nil {
 		return err

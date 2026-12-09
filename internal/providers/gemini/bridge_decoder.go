@@ -78,14 +78,15 @@ func (d *Decoder) Response() map[string]any {
 	return r
 }
 
-// OutputSteps returns native-only replay data after a successful complete turn,
+// OutputSteps returns private replay state after a successful complete turn,
 // index-aligned with Response()["output"]. Treat as sensitive, never log or
-// serialize to a client. Failed/interrupted/length-limited turns return nil.
+// send directly to either peer. Failed/interrupted/length-limited turns return nil.
 func (d *Decoder) OutputSteps() []map[string]any {
 	if d.status != "completed" || d.sinkFailed {
 		return nil
 	}
 	steps := make([]bridgeObj, 0, len(d.ordered))
+	hasNativeSignature := false
 	for _, b := range d.ordered {
 		switch b.kind {
 		case "model_output":
@@ -94,13 +95,20 @@ func (d *Decoder) OutputSteps() []map[string]any {
 			s := bridgeObj{"type": b.kind}
 			if b.sig.Len() > 0 {
 				s["signature"] = b.sig.String()
+				hasNativeSignature = true
 			}
-			if b.txt.Len() > 0 {
+			if strings.TrimSpace(b.txt.String()) != "" {
 				s["summary"] = []bridgeObj{{"type": "text", "text": b.txt.String()}}
 			}
 			steps = append(steps, s)
 		case "function_call":
-			steps = append(steps, bridgeObj{"type": b.kind, "id": b.callID, "name": b.name, "arguments": b.parsed})
+			call := bridgeObj{"type": b.kind, "id": b.callID, "name": b.name, "arguments": b.parsed}
+			if !hasNativeSignature {
+				// Record the absence at the source. Omitting an original signed
+				// thought from client input must never qualify for this case.
+				call[unsignedNativeCall] = true
+			}
+			steps = append(steps, call)
 		}
 	}
 	return steps
@@ -285,7 +293,7 @@ func (d *Decoder) handle(e bridgeObj) (bool, error) {
 		if status != "completed" && status != "requires_action" && status != "incomplete" {
 			return false, errors.New("Gemini interaction did not complete successfully")
 		}
-		signed, calls := false, 0
+		calls := 0
 		for _, b := range d.ordered {
 			if b.status == "in_progress" {
 				if status != "incomplete" {
@@ -295,14 +303,8 @@ func (d *Decoder) handle(e bridgeObj) (bool, error) {
 					return false, err
 				}
 			}
-			if b.kind == "thought" && b.sig.Len() > 0 {
-				signed = true
-			}
 			if b.kind == "function_call" {
 				calls++
-				if status != "incomplete" && !signed {
-					return false, errors.New("Gemini function call lacks a signed thought for replay")
-				}
 			}
 		}
 		if status == "requires_action" && calls == 0 {

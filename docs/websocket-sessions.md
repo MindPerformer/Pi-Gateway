@@ -20,6 +20,13 @@
 例如 `connection_reused=true`、`continuation_mode=full` 是有效组合：连接可以复用，
 但历史或生成参数发生变化时，本轮仍发送完整输入。
 
+HTTP/SSE 入站同样支持上游 WebSocket 复用。客户端可以在读到成功的
+`response.completed` 后关闭 HTTP 响应，无需为了保留上游连接继续等待 HTTP EOF。
+网关仅在真实成功终态的写入和 Flush 期间暂缓普通客户端取消；两者成功后，
+该 HTTP 请求的正常关闭不再打断连接归池。生成中取消、终态写入或 Flush 失败、
+截止时间到达和服务关闭仍按原来的中止规则处理。规则丢弃终态或把非终态改成
+completed 不会提前解除这种取消传播。
+
 ## Pi 的会话边界
 
 请求模式的优先级是 **账号协议覆盖 → API Key transport → 全局运行时设置**。
@@ -47,7 +54,7 @@
 
 ## 新增诊断怎么查看
 
-捕获开启时，在抓包详情的时间线中查看 **`internal / transport / ws_session`**。
+捕获开启时，在传输记录详情的「处理链路」中查看 **`internal / transport / ws_session`**。
 它保存为内部 JSON 诊断，不进入上游响应事件、客户端输出、规则事件回放或用量统计。
 捕获关闭时可使用结构化日志；正常决策是 Debug，全量恢复和 HTTP/SSE 回退是 Warn。
 
@@ -82,6 +89,9 @@
 | `fallback_sse` | 符合发送前回退条件，准备 HTTP/SSE |
 | `baseline` | 是否保留下一轮自动增量需要的基线 |
 | `discarded` | 连接被池丢弃；异步淘汰只输出日志，不异步调用请求抓包 |
+
+`baseline / retained` 表示当时保存了增量基线，不保证该连接之后一直存活到下一轮。
+跨请求确认复用时，仍应核对下一轮的 `sent`、`connection_reused` 和连接 ID。
 
 常见原因：
 

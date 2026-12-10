@@ -132,6 +132,7 @@ jobs:
           events = [json.loads(line) for line in results.read_text().splitlines()]
           required = {'TestPostgresStoreIntegration', 'TestRedisIntegration', 'TestBackendMatrixIntegration', 'TestRulesPostgresPublicationAndUpgrade', 'TestAccountManagementPostgresIntegration'}
           required.add('TestAccountsListPostgresDoesNotWaitForAccountWriter')
+          required.update({'TestAccountUsageCachePostgresRemoteChanges', 'TestAccountUsageCachePostgresRepricingDoesNotDeadlockSettlement', 'TestAccountUsageCachePostgresDisjointRepricingBatches'})
           required.update(f'TestBackendMatrixIntegration/{variant}' for variant in ('sqlite-memory', 'sqlite-redis', 'postgres-memory', 'postgres-redis'))
           for test in sorted(required):
               matches = [event for event in events if event.get('Test') == test]

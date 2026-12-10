@@ -106,10 +106,57 @@ func (s *Server) buildQuotaWindowCostForReport(ctx context.Context, accountID in
 	if cost.UnavailableReason == "low_usage" || cost.UnavailableReason == "no_usage" {
 		s.carryQuotaEstimate(ctx, accountID, window, &cost)
 	}
-	if cost.UnavailableReason == "incomplete_history" {
-		s.tryQuotaSpend(ctx, accountID, window, report, asOf, now, &cost)
+	if cost.UnavailableReason == "incomplete_history" || cost.UnavailableReason == "credits" {
+		s.recoverQuotaEstimate(ctx, accountID, window, report, asOf, now, &cost)
 	}
 	return cost
+}
+
+func (s *Server) recoverQuotaEstimate(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf, now int64, cost *quotaWindowCost) {
+	carried, err := s.carryExhaustedQuotaEstimate(ctx, accountID, window, report, asOf, cost)
+	if err != nil {
+		cost.UnavailableReason = "query_failed"
+		return
+	}
+	if !carried {
+		s.tryQuotaSpend(ctx, accountID, window, report, asOf, now, cost)
+	}
+}
+
+// A later call cannot increase a full-cycle value already established before
+// exhaustion. Keep that known estimate, with its origin, while displaying all
+// recorded usage separately. A reset or an identity change invalidates it.
+func (s *Server) carryExhaustedQuotaEstimate(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf int64, cost *quotaWindowCost) (bool, error) {
+	if window.UsedPercent != 100 || quotaHasPaidBalance(report) {
+		return false, nil
+	}
+	previous, err := s.quotaEstimate(ctx, accountID, window.LimitID, window.Role)
+	if err != nil || !quotaEstimateMatchesCycle(previous, window, cost.StartAt, asOf) {
+		return false, err
+	}
+	points, err := s.quotaReadings(ctx, accountID, window.LimitID, window.Role, previous.AsOf, asOf)
+	if err != nil {
+		return false, err
+	}
+	if len(points) == 0 || points[0].At > previous.AsOf {
+		points = append([]store.QuotaReading{{At: previous.AsOf, ResetAt: previous.ResetAt, UsedPercent: previous.UsedPercent}}, points...)
+	}
+	points = quotaCycleReadings(points, store.QuotaReading{At: asOf, ResetAt: window.ResetAt,
+		WindowSeconds: window.WindowSeconds, UsedPercent: window.UsedPercent})
+	if len(points) == 0 || points[0].At > previous.AsOf {
+		return false, nil
+	}
+	setQuotaEstimate(cost, 100, previous.TotalUSD, previous.BaseTotalUSD)
+	cost.EstimateSource, cost.PreviousAt, cost.UnavailableReason = "history", previous.AsOf, ""
+	return true, nil
+}
+
+func quotaEstimateMatchesCycle(previous *store.QuotaEstimate, window quota.Window, start, asOf int64) bool {
+	return previous != nil && previous.ResetAt == window.ResetAt && previous.StartAt == start &&
+		previous.AsOf >= start && previous.AsOf <= asOf && previous.AsOf < window.ResetAt &&
+		previous.UsedPercent >= quotaEstimateFloor && previous.UsedPercent <= 100 &&
+		previous.TotalUSD > 0 && !math.IsInf(previous.TotalUSD, 0) &&
+		previous.BaseTotalUSD >= 0 && !math.IsInf(previous.BaseTotalUSD, 0)
 }
 
 func setQuotaEstimate(cost *quotaWindowCost, used, total, base float64) {

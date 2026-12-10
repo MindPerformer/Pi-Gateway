@@ -39,21 +39,42 @@ type quotaQueryData struct {
 func (s *Server) prepareQuotaQuery(ctx context.Context, account *store.Account) (context.Context, *quotaQueryData) {
 	data := &quotaQueryData{readings: map[quotaReadingKey]quotaReadingsResult{}, estimates: map[quotaHistoryKey]quotaEstimateResult{}}
 	var price func(store.UsageRecord) (int64, int64, bool)
+	var key store.AccountUsageSnapshotKey
+	if s.pricing != nil {
+		key.Prices = s.pricing.Snapshot()
+	}
 	var since int64
 	if account.CodexLinked() {
 		if snapshot := s.accounts.QuotaSnapshot(account); snapshot != nil && snapshot.Report != nil {
 			asOf := quotaSnapshotTime(account, snapshot.Report)
-			since = asOf - quotaSpendHistory
-			for _, window := range snapshot.Report.Windows {
-				if window.LimitID == "codex" && window.WindowSeconds > 0 && window.WindowSeconds <= window.ResetAt/1000 {
-					since = min(since, window.ResetAt-window.WindowSeconds*1000)
-				}
-			}
-			price = newQuotaRecordPricer(s.quotaPriceSnapshot())
+			since = quotaUsageSince(snapshot.Report, asOf)
+			quotaPrices := s.quotaPriceSnapshot()
+			key.QuotaPrices = quotaPrices
+			price = newQuotaRecordPricer(quotaPrices)
 		}
 	}
-	data.usage, data.err = s.store.LoadAccountUsageSnapshot(ctx, account.ID, since, price)
+	currentKey := func() store.AccountUsageSnapshotKey {
+		var current store.AccountUsageSnapshotKey
+		if s.pricing != nil {
+			current.Prices = s.pricing.Snapshot()
+		}
+		if price != nil {
+			current.QuotaPrices = s.quotaPriceSnapshot()
+		}
+		return current
+	}
+	data.usage, data.err = s.store.LoadCachedAccountUsageSnapshot(ctx, account.ID, since, key, price, currentKey)
 	return context.WithValue(ctx, quotaQueryContextKey{}, data), data
+}
+
+func quotaUsageSince(report *quota.Report, asOf int64) int64 {
+	since := asOf - quotaSpendHistory
+	for _, window := range report.Windows {
+		if window.LimitID == "codex" && window.WindowSeconds > 0 && window.WindowSeconds <= window.ResetAt/1000 {
+			since = min(since, window.ResetAt-window.WindowSeconds*1000)
+		}
+	}
+	return since
 }
 
 func quotaSnapshotTime(account *store.Account, report *quota.Report) int64 {

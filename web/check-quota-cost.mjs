@@ -103,13 +103,13 @@ async function checkLocale(locale) {
     })
     assert.ok(unavailable.includes('—'))
     assert.ok(unavailable.includes(t('quota.costMissingSnapshot')))
-    for (const [reason, key] of Object.entries({
+    await Promise.all(Object.entries({
         credits: 'quota.costCredits',
         incomplete_history: 'quota.costIncompleteHistory',
         low_usage: 'quota.costLowUsage',
         unpriced: 'quota.costUnpriced',
         no_usage: 'quota.costNoUsage'
-    })) {
+    }).map(async ([reason, key]) => {
         const blocked = await render({usage, windowCost: {
             ...windowCost, estimated_total_usd: null, estimated_remaining_usd: null,
             unavailable_reason: reason
@@ -118,7 +118,7 @@ async function checkLocale(locale) {
         assert.ok(textContent(blocked).includes(money.money(10)))
         assert.ok(textContent(blocked).includes('—'))
         assert.ok(!textContent(blocked).includes(money.money(40)))
-    }
+    }))
     const exhausted = await render({usage, windowCost: {
         ...windowCost, estimated_total_usd: 10, estimated_remaining_usd: 0
     }})

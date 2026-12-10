@@ -76,25 +76,35 @@ func TestAccountsListExhaustedAndDisabledAccounts(t *testing.T) {
 		t.Fatalf("accounts=%d, want 2", len(body.Accounts))
 	}
 	for _, account := range body.Accounts {
-		if account.Quota.Cost == nil || account.Quota.Cost.CostMicros <= 0 {
-			t.Fatalf("account %d lost retained spend", account.ID)
+		assertLargeAccountsLatencyAccount(t, account, f.accounts[1].ID)
+	}
+}
+
+func assertLargeAccountsLatencyAccount(t *testing.T, account accountView, disabledID int64) {
+	t.Helper()
+	if account.Quota.Cost == nil || account.Quota.Cost.CostMicros <= 0 {
+		t.Fatalf("account %d lost retained spend", account.ID)
+	}
+	if account.ID == disabledID {
+		if account.Enabled || account.TokenExpiresInMS >= 0 {
+			t.Fatal("disabled expired account state changed")
 		}
-		if account.ID == f.accounts[1].ID {
-			if account.Enabled || account.TokenExpiresInMS >= 0 {
-				t.Fatal("disabled expired account state changed")
-			}
-			continue
+		return
+	}
+	assertExhaustedAccountCapacity(t, account)
+}
+
+func assertExhaustedAccountCapacity(t *testing.T, account accountView) {
+	t.Helper()
+	if len(account.Quota.WindowCosts) != 2 {
+		t.Fatalf("exhausted account windows=%d, want 2", len(account.Quota.WindowCosts))
+	}
+	for _, cost := range account.Quota.WindowCosts {
+		if cost.Usage == nil || cost.EstimatedTotalUSD == nil || cost.EstimatedRemainingUSD == nil {
+			t.Fatalf("known exhaustion lost estimate: %+v", cost)
 		}
-		if len(account.Quota.WindowCosts) != 2 {
-			t.Fatalf("exhausted account windows=%d, want 2", len(account.Quota.WindowCosts))
-		}
-		for _, cost := range account.Quota.WindowCosts {
-			if cost.Usage == nil || cost.EstimatedTotalUSD == nil || cost.EstimatedRemainingUSD == nil {
-				t.Fatalf("known exhaustion lost estimate: %+v", cost)
-			}
-			if *cost.EstimatedTotalUSD != float64(cost.Usage.CostMicros)/1e6 || *cost.EstimatedRemainingUSD != 0 {
-				t.Fatalf("known 100%% capacity differs from fully recorded spend: %+v", cost)
-			}
+		if *cost.EstimatedTotalUSD != float64(cost.Usage.CostMicros)/1e6 || *cost.EstimatedRemainingUSD != 0 {
+			t.Fatalf("known 100%% capacity differs from fully recorded spend: %+v", cost)
 		}
 	}
 }
@@ -166,37 +176,42 @@ func prepareLargeAccountsLatencyIteration(b *testing.B, f *accountsLatencyFixtur
 func BenchmarkAccountsSettlementWrites(b *testing.B) {
 	for _, parallel := range []bool{false, true} {
 		b.Run(fmt.Sprintf("parallel=%t", parallel), func(b *testing.B) {
-			f := newAccountsLatencyFixture(b, accountsLatencyStore(b, false), 10)
-			var sequence atomic.Int64
-			write := func() {
-				n := sequence.Add(1)
-				r := &store.UsageRecord{AccountID: f.accounts[0].ID, Model: "gpt-6.1-sol",
-					RequestID: fmt.Sprintf("write-overhead-%d", n), StartedAt: f.now + n,
-					InputTokens: ptr(10000), CachedTokens: ptr(8000), OutputTokens: ptr(1000)}
-				id, err := f.store.StartUsageRecord(b.Context(), r)
-				if err != nil {
-					b.Error(err)
-					return
-				}
-				r.Outcome, r.UpstreamSendState = "succeeded", "sent"
-				r.StatusCode, r.CompletedAt = http.StatusOK, r.StartedAt+1
-				if err := f.store.FinishUsageRecord(b.Context(), id, r); err != nil {
-					b.Error(err)
-				}
-			}
-			b.ReportAllocs()
-			b.ResetTimer()
-			if parallel {
-				b.RunParallel(func(pb *testing.PB) {
-					for pb.Next() {
-						write()
-					}
-				})
-			} else {
-				for i := 0; i < b.N; i++ {
-					write()
-				}
+			benchmarkAccountSettlementWrites(b, parallel)
+		})
+	}
+}
+
+func benchmarkAccountSettlementWrites(b *testing.B, parallel bool) {
+	f := newAccountsLatencyFixture(b, accountsLatencyStore(b, false), 10)
+	var sequence atomic.Int64
+	write := func() { writeAccountSettlement(b, f, sequence.Add(1)) }
+	b.ReportAllocs()
+	b.ResetTimer()
+	if parallel {
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				write()
 			}
 		})
+	} else {
+		for i := 0; i < b.N; i++ {
+			write()
+		}
+	}
+}
+
+func writeAccountSettlement(b *testing.B, f *accountsLatencyFixture, n int64) {
+	r := &store.UsageRecord{AccountID: f.accounts[0].ID, Model: "gpt-6.1-sol",
+		RequestID: fmt.Sprintf("write-overhead-%d", n), StartedAt: f.now + n,
+		InputTokens: ptr(10000), CachedTokens: ptr(8000), OutputTokens: ptr(1000)}
+	id, err := f.store.StartUsageRecord(b.Context(), r)
+	if err != nil {
+		b.Error(err)
+		return
+	}
+	r.Outcome, r.UpstreamSendState = "succeeded", "sent"
+	r.StatusCode, r.CompletedAt = http.StatusOK, r.StartedAt+1
+	if err := f.store.FinishUsageRecord(b.Context(), id, r); err != nil {
+		b.Error(err)
 	}
 }

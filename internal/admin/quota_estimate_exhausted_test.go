@@ -129,19 +129,29 @@ func TestQuotaCostCarriesExhaustedSameCycleEstimate(t *testing.T) {
 				}
 				s := &Server{store: db}
 				got := s.buildQuotaWindowCost(t.Context(), 1, window, asOf, asOf)
-				if got.EstimatedTotalUSD == nil || *got.EstimatedTotalUSD != previous.TotalUSD || got.EstimatedRemainingUSD == nil || *got.EstimatedRemainingUSD != 0 ||
-					got.EstimatedBaseTotalUSD == nil || *got.EstimatedBaseTotalUSD != previous.BaseTotalUSD || got.EstimatedBaseRemainingUSD == nil || *got.EstimatedBaseRemainingUSD != 0 {
-					t.Fatalf("exhausted estimate changed: %+v", got)
-				}
-				if got.EstimateSource != "history" || got.PreviousAt != previous.AsOf || got.UnavailableReason != "" || got.Usage == nil || got.Usage.CostMicros != 2000000 {
-					t.Fatalf("exhausted estimate lost its origin or current usage: %+v", got)
-				}
-				saved, err := db.GetQuotaEstimate(t.Context(), 1, window.LimitID, window.Role)
-				if err != nil || saved == nil || saved.AsOf != previous.AsOf || saved.TotalUSD != previous.TotalUSD {
-					t.Fatalf("reuse overwrote the valid estimate: %+v error=%v", saved, err)
-				}
+				assertExhaustedHistoricalValue(t, got, previous)
+				assertExhaustedEstimateUnchanged(t, db, previous)
 			})
 		}
+	}
+}
+
+func assertExhaustedHistoricalValue(t *testing.T, got quotaWindowCost, previous *store.QuotaEstimate) {
+	t.Helper()
+	if got.EstimatedTotalUSD == nil || *got.EstimatedTotalUSD != previous.TotalUSD || got.EstimatedRemainingUSD == nil || *got.EstimatedRemainingUSD != 0 ||
+		got.EstimatedBaseTotalUSD == nil || *got.EstimatedBaseTotalUSD != previous.BaseTotalUSD || got.EstimatedBaseRemainingUSD == nil || *got.EstimatedBaseRemainingUSD != 0 {
+		t.Fatalf("exhausted estimate changed: %+v", got)
+	}
+	if got.EstimateSource != "history" || got.PreviousAt != previous.AsOf || got.UnavailableReason != "" || got.Usage == nil || got.Usage.CostMicros != 2000000 {
+		t.Fatalf("exhausted estimate lost its origin or current usage: %+v", got)
+	}
+}
+
+func assertExhaustedEstimateUnchanged(t *testing.T, db *store.Store, previous *store.QuotaEstimate) {
+	t.Helper()
+	saved, err := db.GetQuotaEstimate(t.Context(), previous.AccountID, previous.LimitID, previous.Role)
+	if err != nil || saved == nil || saved.AsOf != previous.AsOf || saved.TotalUSD != previous.TotalUSD {
+		t.Fatalf("reuse overwrote the valid estimate: %+v error=%v", saved, err)
 	}
 }
 

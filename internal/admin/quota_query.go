@@ -47,12 +47,7 @@ func (s *Server) prepareQuotaQuery(ctx context.Context, account *store.Account) 
 	if account.CodexLinked() {
 		if snapshot := s.accounts.QuotaSnapshot(account); snapshot != nil && snapshot.Report != nil {
 			asOf := quotaSnapshotTime(account, snapshot.Report)
-			since = asOf - quotaSpendHistory
-			for _, window := range snapshot.Report.Windows {
-				if window.LimitID == "codex" && window.WindowSeconds > 0 && window.WindowSeconds <= window.ResetAt/1000 {
-					since = min(since, window.ResetAt-window.WindowSeconds*1000)
-				}
-			}
+			since = quotaUsageSince(snapshot.Report, asOf)
 			quotaPrices := s.quotaPriceSnapshot()
 			key.QuotaPrices = quotaPrices
 			price = newQuotaRecordPricer(quotaPrices)
@@ -70,6 +65,16 @@ func (s *Server) prepareQuotaQuery(ctx context.Context, account *store.Account) 
 	}
 	data.usage, data.err = s.store.LoadCachedAccountUsageSnapshot(ctx, account.ID, since, key, price, currentKey)
 	return context.WithValue(ctx, quotaQueryContextKey{}, data), data
+}
+
+func quotaUsageSince(report *quota.Report, asOf int64) int64 {
+	since := asOf - quotaSpendHistory
+	for _, window := range report.Windows {
+		if window.LimitID == "codex" && window.WindowSeconds > 0 && window.WindowSeconds <= window.ResetAt/1000 {
+			since = min(since, window.ResetAt-window.WindowSeconds*1000)
+		}
+	}
+	return since
 }
 
 func quotaSnapshotTime(account *store.Account, report *quota.Report) int64 {

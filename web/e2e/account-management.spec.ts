@@ -129,7 +129,7 @@ test('额度整周期金额可切换口径并保留选择，历史预估仅在�
     await expect(quota.locator('.cost-used')).toHaveText('已用 US$10.00')
     await expect(quota.locator('.cost-estimate')).toHaveText('整周期 US$40.00')
     await expect(quota).not.toContainText('部分估算')
-    await expect(quota.locator('.cost-summary')).toHaveAttribute('title', /本周期尚在积累用量/)
+    await expect(quota.locator('.cost-summary')).toHaveAttribute('title', /沿用此前保存的有效整周期估算/)
     await expect(quota.locator('.cost-summary')).not.toHaveAttribute('title', /缺少定价|部分估算/)
     await quota.getByRole('button', {name: /7d/}).click()
     const dialog = page.getByRole('dialog', {name: /额度用量/})

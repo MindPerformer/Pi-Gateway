@@ -3,14 +3,19 @@ package api
 import (
 	"context"
 	"sync"
+	"time"
 )
 
 // sseDeliveryContext separates a completed SSE response from its HTTP lifetime.
 // A client may close the response as soon as its terminal event is flushed,
 // before the upstream stream has retained and released its WebSocket.
 type sseDeliveryContext struct {
-	context.Context
-	parent         context.Context
+	deadline       time.Time
+	hasDeadline    bool
+	done           <-chan struct{}
+	linkedErr      func() error
+	linkedValue    func(any) any
+	parentState    func() (error, error)
 	cancel         context.CancelCauseFunc
 	deadlineCancel context.CancelFunc
 	stopParent     func()
@@ -22,14 +27,17 @@ type sseDeliveryContext struct {
 
 func newSSEDeliveryContext(parent, shutdown context.Context) *sseDeliveryContext {
 	base := context.WithoutCancel(parent)
-	deadlineCancel := func() {}
-	if deadline, ok := parent.Deadline(); ok {
+	var deadlineCancel context.CancelFunc
+	deadline, hasDeadline := parent.Deadline()
+	if hasDeadline {
 		base, deadlineCancel = context.WithDeadline(base, deadline)
 	}
 	ctx, cancel := context.WithCancelCause(base)
 	d := &sseDeliveryContext{
-		Context: ctx, parent: parent, cancel: cancel, deadlineCancel: deadlineCancel,
-		stopShutdown: func() {},
+		deadline: deadline, hasDeadline: hasDeadline, done: ctx.Done(),
+		linkedErr: ctx.Err, linkedValue: ctx.Value,
+		parentState: func() (error, error) { return parent.Err(), context.Cause(parent) },
+		cancel:      cancel, deadlineCancel: deadlineCancel,
 	}
 	d.stopParent = watchSSEContext(parent, d.parentCanceled)
 	if shutdown != nil {
@@ -56,32 +64,44 @@ func watchSSEContext(ctx context.Context, callback func()) func() {
 }
 
 func (d *sseDeliveryContext) parentCanceled() {
-	if d.parent.Err() == nil || d.parent.Err() == context.DeadlineExceeded {
+	err, cause := d.parentState()
+	if err == nil || err == context.DeadlineExceeded {
 		// The copied deadline remains active even during terminal delivery and
 		// preserves DeadlineExceeded instead of converting it to Canceled.
 		return
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	cause := context.Cause(d.parent)
 	if (!d.terminalWrite && !d.delivered) || cause != context.Canceled {
 		d.cancel(cause)
 	}
 }
 
+func (d *sseDeliveryContext) Deadline() (time.Time, bool) {
+	return d.deadline, d.hasDeadline
+}
+
+func (d *sseDeliveryContext) Done() <-chan struct{} {
+	return d.done
+}
+
 func (d *sseDeliveryContext) Err() error {
 	// Dispatch checks must not wait for the parent's AfterFunc to be scheduled.
 	d.parentCanceled()
-	return d.Context.Err()
+	return d.linkedErr()
+}
+
+func (d *sseDeliveryContext) Value(key any) any {
+	return d.linkedValue(key)
 }
 
 func (d *sseDeliveryContext) beginTerminal() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if err := d.Context.Err(); err != nil {
+	if err := d.linkedErr(); err != nil {
 		return err
 	}
-	if err := d.parent.Err(); err != nil {
+	if err, _ := d.parentState(); err != nil {
 		return err
 	}
 	d.terminalWrite = true
@@ -92,8 +112,10 @@ func (d *sseDeliveryContext) finishTerminal(delivered bool) {
 	d.mu.Lock()
 	d.terminalWrite = false
 	d.delivered = delivered
-	if !delivered && d.parent.Err() != nil && d.parent.Err() != context.DeadlineExceeded {
-		d.cancel(context.Cause(d.parent))
+	if !delivered {
+		if err, cause := d.parentState(); err != nil && err != context.DeadlineExceeded {
+			d.cancel(cause)
+		}
 	}
 	d.mu.Unlock()
 }
@@ -101,7 +123,11 @@ func (d *sseDeliveryContext) finishTerminal(delivered bool) {
 func (d *sseDeliveryContext) close() {
 	// Stop and join without holding mu: the parent callback may be using it.
 	d.stopParent()
-	d.stopShutdown()
+	if d.stopShutdown != nil {
+		d.stopShutdown()
+	}
 	d.cancel(context.Canceled)
-	d.deadlineCancel()
+	if d.deadlineCancel != nil {
+		d.deadlineCancel()
+	}
 }

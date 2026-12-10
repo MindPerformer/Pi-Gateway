@@ -164,45 +164,53 @@ func (s *Server) serveSSE(w http.ResponseWriter, ctx context.Context, p *prepare
 		return store.OutcomeError, err
 	}
 
-	delivery := &sseDelivery{writer: w, prepared: p, flusher: flusher, first: true}
+	completion := newSSEDeliveryContext(ctx, s.shutdownCtx)
+	defer completion.close()
+	ctx = completion
+	delivery := &sseDelivery{writer: w, prepared: p, flusher: flusher, first: true, completion: completion}
 	_, err := s.streamWith429Retry(ctx, p, req, func(event *upstream.Event) error { return delivery.onEvent(ctx, event) })
 	if err != nil {
-		outcome := outcomeFor(err, ctx)
-		// Once a terminal event has reached the client, a subsequent context
-		// cancellation must not append a second, contradictory error frame.
-		if delivery.terminal {
-			if delivery.completed {
-				return store.OutcomeOK, nil
-			}
-			return outcome, err
-		}
-		if ctx.Err() != nil || isDownstreamClosed(err) {
-			return outcome, err
-		}
-		if !delivery.wroteHeaders {
-			writeError(captureJSONResponse(w, p.Recorder, "error"), errorFromUpstream(err, p.ResponseHeaders))
-			return outcome, err
-		}
-		// HTTP headers are already committed; include retry metadata in the
-		// structured error frame as well, without duplicating upstream errors.
-		if delivery.errorForwarded {
-			return outcome, err
-		}
-		frame, _ := json.Marshal(streamErrorPayload(err, p.ResponseHeaders))
-		setResponseWriteDeadline(w)
-		formatted := formatSSEFrame(frame)
-		if n, werr := w.Write(formatted); werr == nil && n == len(formatted) && p.Recorder != nil {
-			p.Recorder.OnFrame(capture.DirClientOut, "sse_event", "error", frame, nil)
-		}
-		setResponseWriteDeadline(w)
-		flusher.Flush()
-		return outcome, err
+		return delivery.finishError(ctx, err)
 	}
 
 	delivery.commit()
 	setResponseWriteDeadline(w)
 	flusher.Flush()
 	return store.OutcomeOK, nil
+}
+
+func (delivery *sseDelivery) finishError(ctx context.Context, err error) (string, error) {
+	outcome := outcomeFor(err, ctx)
+	// Once a terminal event has reached the client, a subsequent context
+	// cancellation must not append a second, contradictory error frame.
+	if delivery.terminal {
+		if delivery.completed {
+			return store.OutcomeOK, nil
+		}
+		return outcome, err
+	}
+	if ctx.Err() != nil || isDownstreamClosed(err) {
+		return outcome, err
+	}
+	w, p := delivery.writer, delivery.prepared
+	if !delivery.wroteHeaders {
+		writeError(captureJSONResponse(w, p.Recorder, "error"), errorFromUpstream(err, p.ResponseHeaders))
+		return outcome, err
+	}
+	// HTTP headers are already committed; include retry metadata in the
+	// structured error frame as well, without duplicating upstream errors.
+	if delivery.errorForwarded {
+		return outcome, err
+	}
+	frame, _ := json.Marshal(streamErrorPayload(err, p.ResponseHeaders))
+	setResponseWriteDeadline(w)
+	formatted := formatSSEFrame(frame)
+	if n, werr := w.Write(formatted); werr == nil && n == len(formatted) && p.Recorder != nil {
+		p.Recorder.OnFrame(capture.DirClientOut, "sse_event", "error", frame, nil)
+	}
+	setResponseWriteDeadline(w)
+	delivery.flusher.Flush()
+	return outcome, err
 }
 
 func setResponseWriteDeadline(w http.ResponseWriter) {
@@ -415,6 +423,7 @@ type sseDelivery struct {
 	flusher                             http.Flusher
 	wroteHeaders, first, errorForwarded bool
 	terminal, completed                 bool
+	completion                          *sseDeliveryContext
 }
 
 func (delivery *sseDelivery) commit() {
@@ -435,6 +444,7 @@ func (delivery *sseDelivery) commit() {
 	}
 }
 func (delivery *sseDelivery) onEvent(ctx context.Context, event *upstream.Event) error {
+	upstreamCompleted := successfulSSECompletion(event)
 	if delivery.first {
 		delivery.first = false
 		if delivery.prepared.Recorder != nil {
@@ -448,16 +458,9 @@ func (delivery *sseDelivery) onEvent(ctx context.Context, event *upstream.Event)
 	if event == nil {
 		return nil
 	}
-	delivery.commit()
-	setResponseWriteDeadline(delivery.writer)
-	frame := formatSSEFrame(event.Raw)
-	if n, werr := delivery.writer.Write(frame); werr != nil {
-		return &upstream.DownstreamClosedError{Err: werr}
-	} else if n != len(frame) {
-		return &upstream.DownstreamClosedError{Err: io.ErrShortWrite}
-	}
-	if err := http.NewResponseController(delivery.writer).Flush(); err != nil {
-		return &upstream.DownstreamClosedError{Err: err}
+	protectTerminal := delivery.completion != nil && upstreamCompleted && successfulSSECompletion(event)
+	if err := delivery.writeEvent(event, protectTerminal); err != nil {
+		return err
 	}
 	if upstreamEventContainsError(event) {
 		delivery.errorForwarded = true
@@ -469,6 +472,39 @@ func (delivery *sseDelivery) onEvent(ctx context.Context, event *upstream.Event)
 	if delivery.prepared.Recorder != nil {
 		// The client hop: exactly the bytes handed to the client.
 		delivery.prepared.Recorder.OnFrame(capture.DirClientOut, "sse_event", event.Type, event.Raw, event.Data)
+	}
+	return nil
+}
+
+func successfulSSECompletion(event *upstream.Event) bool {
+	if event == nil || (event.Type != upstream.EventResponseCompleted && event.Type != upstream.EventResponseDone) {
+		return false
+	}
+	response, ok := event.Data["response"].(map[string]any)
+	if !ok {
+		return false
+	}
+	status, _ := response["status"].(string)
+	return (status == "" || status == "completed") && upstream.FailureFromEvent(event) == nil
+}
+
+func (delivery *sseDelivery) writeEvent(event *upstream.Event, protectTerminal bool) (err error) {
+	if protectTerminal {
+		if err = delivery.completion.beginTerminal(); err != nil {
+			return err
+		}
+		defer func() { delivery.completion.finishTerminal(err == nil) }()
+	}
+	delivery.commit()
+	setResponseWriteDeadline(delivery.writer)
+	frame := formatSSEFrame(event.Raw)
+	if n, werr := delivery.writer.Write(frame); werr != nil {
+		return &upstream.DownstreamClosedError{Err: werr}
+	} else if n != len(frame) {
+		return &upstream.DownstreamClosedError{Err: io.ErrShortWrite}
+	}
+	if err := http.NewResponseController(delivery.writer).Flush(); err != nil {
+		return &upstream.DownstreamClosedError{Err: err}
 	}
 	return nil
 }

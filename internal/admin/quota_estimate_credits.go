@@ -25,8 +25,16 @@ type quotaDryRun struct {
 // earlier reading showing any quota left, the beginning of the dry run is
 // unknown and its calls cannot establish included subscription capacity.
 func (s *Server) quotaPaidAfterExhaustion(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf int64, calls []quotaConsumedCall) (bool, error) {
+	_, mixed, err := s.quotaFirstMixedCall(ctx, accountID, window, report, asOf, calls)
+	return mixed, err
+}
+
+// Keep the first affected call, so a later exhausted stretch does not discard
+// a usable earlier stretch of the same cycle. The cutoff is shared by all
+// Codex windows because they draw from the same subscription usage.
+func (s *Server) quotaFirstMixedCall(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf int64, calls []quotaConsumedCall) (int64, bool, error) {
 	if len(calls) == 0 {
-		return false, nil
+		return 0, false, nil
 	}
 	// The indexed snapshot is ordered; the uncached SQL path has no
 	// ordering contract. Do not mutate the caller's slice when sorting it.
@@ -39,51 +47,76 @@ func (s *Server) quotaPaidAfterExhaustion(ctx context.Context, accountID int64, 
 	if report != nil {
 		windows = report.Windows
 	}
+	var first int64
+	var mixed bool
 	for _, current := range windows {
 		if current.LimitID != "codex" || math.IsNaN(current.UsedPercent) || math.IsInf(current.UsedPercent, 0) {
 			continue
 		}
-		points, err := s.quotaReadings(ctx, accountID, current.LimitID, current.Role, asOf-quotaSpendHistory, asOf)
+		at, found, err := s.quotaWindowMixedCall(ctx, accountID, current, asOf, calls)
 		if err != nil {
-			return false, err
+			return 0, false, err
 		}
-		// A saved whole is also a known reading. This covers installations
-		// upgraded with a prior estimate but no quota-reading history yet.
-		previous, err := s.quotaEstimate(ctx, accountID, current.LimitID, current.Role)
-		if err != nil {
-			return false, err
-		}
-		if previous != nil && previous.AsOf <= asOf && !slices.ContainsFunc(points, func(p store.QuotaReading) bool { return p.At == previous.AsOf }) {
-			points = append(points, store.QuotaReading{At: previous.AsOf, ResetAt: previous.ResetAt, UsedPercent: previous.UsedPercent})
-			slices.SortFunc(points, func(a, b store.QuotaReading) int {
-				if a.At < b.At {
-					return -1
-				}
-				if a.At > b.At {
-					return 1
-				}
-				return 0
-			})
-		}
-		if len(points) == 0 || points[len(points)-1].At < asOf {
-			points = append(points, store.QuotaReading{At: asOf, ResetAt: current.ResetAt, UsedPercent: current.UsedPercent})
-		}
-		for _, run := range quotaDryRuns(points) {
-			// Seek to the dry interval instead of rescanning the whole window for
-			// every historical exhaustion/refill cycle.
-			start := sort.Search(len(calls), func(i int) bool { return calls[i].at >= run.lastLeft })
-			for i := start; i < len(calls); i++ {
-				call := calls[i]
-				if run.refilled > 0 && call.at >= run.refilled {
-					break
-				}
-				if run.lastLeft == 0 || call.answered && call.at >= run.firstDry {
-					return true, nil
-				}
-			}
+		if found && (!mixed || at < first) {
+			first, mixed = at, true
 		}
 	}
-	return false, nil
+	return first, mixed, nil
+}
+
+func (s *Server) quotaWindowMixedCall(ctx context.Context, accountID int64, window quota.Window, asOf int64, calls []quotaConsumedCall) (int64, bool, error) {
+	points, err := s.quotaCreditReadings(ctx, accountID, window, asOf)
+	if err != nil {
+		return 0, false, err
+	}
+	// Dry runs are chronological, so the first matching run also contains
+	// this window's earliest affected call.
+	for _, run := range quotaDryRuns(points) {
+		if at, found := quotaDryCall(calls, run); found {
+			return at, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
+func (s *Server) quotaCreditReadings(ctx context.Context, accountID int64, window quota.Window, asOf int64) ([]store.QuotaReading, error) {
+	points, err := s.quotaReadings(ctx, accountID, window.LimitID, window.Role, asOf-quotaSpendHistory, asOf)
+	if err != nil {
+		return nil, err
+	}
+	// A saved whole is also a known reading. This covers installations
+	// upgraded with a prior estimate but no quota-reading history yet.
+	previous, err := s.quotaEstimate(ctx, accountID, window.LimitID, window.Role)
+	if err != nil {
+		return nil, err
+	}
+	if previous != nil && previous.AsOf <= asOf && !slices.ContainsFunc(points, func(p store.QuotaReading) bool { return p.At == previous.AsOf }) {
+		points = append(points, store.QuotaReading{At: previous.AsOf, ResetAt: previous.ResetAt, UsedPercent: previous.UsedPercent})
+		slices.SortFunc(points, func(a, b store.QuotaReading) int { return cmp.Compare(a.At, b.At) })
+	}
+	if len(points) == 0 || points[len(points)-1].At < asOf {
+		points = append(points, store.QuotaReading{At: asOf, ResetAt: window.ResetAt, UsedPercent: window.UsedPercent})
+	}
+	return points, nil
+}
+
+func quotaDryCall(calls []quotaConsumedCall, run quotaDryRun) (int64, bool) {
+	// Seek to the dry interval instead of rescanning the whole window for
+	// every historical exhaustion/refill cycle.
+	from := run.firstDry
+	if run.lastLeft == 0 {
+		from = 0
+	}
+	start := sort.Search(len(calls), func(i int) bool { return calls[i].at >= from })
+	for _, call := range calls[start:] {
+		if run.refilled > 0 && call.at >= run.refilled {
+			break
+		}
+		if run.lastLeft == 0 || call.answered {
+			return call.at, true
+		}
+	}
+	return 0, false
 }
 
 func quotaDryRuns(points []store.QuotaReading) []quotaDryRun {

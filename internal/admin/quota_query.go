@@ -39,6 +39,10 @@ type quotaQueryData struct {
 func (s *Server) prepareQuotaQuery(ctx context.Context, account *store.Account) (context.Context, *quotaQueryData) {
 	data := &quotaQueryData{readings: map[quotaReadingKey]quotaReadingsResult{}, estimates: map[quotaHistoryKey]quotaEstimateResult{}}
 	var price func(store.UsageRecord) (int64, int64, bool)
+	var key store.AccountUsageSnapshotKey
+	if s.pricing != nil {
+		key.Prices = s.pricing.Snapshot()
+	}
 	var since int64
 	if account.CodexLinked() {
 		if snapshot := s.accounts.QuotaSnapshot(account); snapshot != nil && snapshot.Report != nil {
@@ -49,10 +53,22 @@ func (s *Server) prepareQuotaQuery(ctx context.Context, account *store.Account) 
 					since = min(since, window.ResetAt-window.WindowSeconds*1000)
 				}
 			}
-			price = newQuotaRecordPricer(s.quotaPriceSnapshot())
+			quotaPrices := s.quotaPriceSnapshot()
+			key.QuotaPrices = quotaPrices
+			price = newQuotaRecordPricer(quotaPrices)
 		}
 	}
-	data.usage, data.err = s.store.LoadAccountUsageSnapshot(ctx, account.ID, since, price)
+	currentKey := func() store.AccountUsageSnapshotKey {
+		var current store.AccountUsageSnapshotKey
+		if s.pricing != nil {
+			current.Prices = s.pricing.Snapshot()
+		}
+		if price != nil {
+			current.QuotaPrices = s.quotaPriceSnapshot()
+		}
+		return current
+	}
+	data.usage, data.err = s.store.LoadCachedAccountUsageSnapshot(ctx, account.ID, since, key, price, currentKey)
 	return context.WithValue(ctx, quotaQueryContextKey{}, data), data
 }
 

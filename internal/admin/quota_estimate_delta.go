@@ -13,9 +13,9 @@ import (
 const quotaSpendHistory = int64(45 * 24 * time.Hour / time.Millisecond)
 
 type quotaSpendCall struct {
-	at, tokens int64
-	cost, base float64
-	priced     bool
+	at, completed, tokens int64
+	cost, base            float64
+	priced                bool
 }
 
 type quotaSpendEstimate struct {
@@ -60,20 +60,20 @@ func (s *Server) tryQuotaSpend(ctx context.Context, accountID int64, window quot
 	usage, err := s.quotaUsage(ctx, accountID, store.UsageRange{Start: points[0].At, End: asOf}, asOf,
 		func(call store.QuotaUsageCall) {
 			consumed = append(consumed, quotaConsumedCall{at: call.At, answered: call.StatusCode < 400})
-			calls = append(calls, quotaSpendCall{at: call.At, tokens: call.Tokens, cost: float64(call.CostMicros) / 1e6, base: float64(call.BaseCostMicros) / 1e6, priced: call.Priced})
+			calls = append(calls, quotaSpendCall{at: call.At, completed: call.CompletedAt, tokens: call.Tokens, cost: float64(call.CostMicros) / 1e6, base: float64(call.BaseCostMicros) / 1e6, priced: call.Priced})
 		})
 	if err != nil {
 		cost.UnavailableReason = "query_failed"
 		return
 	}
-	mixed, err := s.quotaPaidAfterExhaustion(ctx, accountID, window, report, asOf, consumed)
+	firstMixed, mixed, err := s.quotaFirstMixedCall(ctx, accountID, window, report, asOf, consumed)
 	if err != nil {
 		cost.UnavailableReason = "query_failed"
 		return
 	}
 	if mixed {
 		cost.UnavailableReason = "credits"
-		return
+		points, calls = quotaSpendBefore(points, calls, firstMixed)
 	}
 	estimate, _ := reckonQuotaSpend(points, calls, usage.FirstOwnAt)
 	if estimate == nil {
@@ -86,6 +86,21 @@ func (s *Server) tryQuotaSpend(ctx context.Context, accountID int64, window quot
 		cost.StartAt = estimate.since
 	}
 	// Magpie carries window Holds across resets, not a fitted WindowSpend.
+}
+
+func quotaSpendBefore(points []store.QuotaReading, calls []quotaSpendCall, firstMixed int64) ([]store.QuotaReading, []quotaSpendCall) {
+	end := slices.IndexFunc(points, func(p store.QuotaReading) bool { return p.At > firstMixed })
+	if end >= 0 {
+		points = points[:end]
+	}
+	if len(points) == 0 {
+		return nil, nil
+	}
+	until := points[len(points)-1].At
+	// A call that started before the last clean reading but was settled after
+	// it cannot explain that reading's consumption either.
+	calls = slices.DeleteFunc(calls, func(c quotaSpendCall) bool { return c.at >= until || c.completed > until })
+	return points, calls
 }
 
 func quotaCycleReadings(points []store.QuotaReading, current store.QuotaReading) []store.QuotaReading {

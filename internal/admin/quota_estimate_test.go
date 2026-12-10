@@ -164,8 +164,10 @@ func TestQuotaCostCreditsAndExhaustedCalls(t *testing.T) {
 	}
 	seedAccountCost(t, db, accountCostSeed{accountID: 1, start: start + 1100, completed: start + 1101, cost: ptr(1000000), outcome: "succeeded", sent: "sent"})
 	mixed := s.buildQuotaWindowCost(t.Context(), 1, window, start+2000, start+2000)
-	if mixed.UnavailableReason != "credits" || mixed.EstimatedTotalUSD != nil {
-		t.Fatalf("calls after exhaustion inflated the window: %+v", mixed)
+	if mixed.UnavailableReason != "" || mixed.EstimatedTotalUSD == nil || *mixed.EstimatedTotalUSD != *dry.EstimatedTotalUSD ||
+		mixed.EstimatedRemainingUSD == nil || *mixed.EstimatedRemainingUSD != 0 || mixed.EstimateSource != "history" ||
+		mixed.PreviousAt != dry.AsOf || mixed.Usage == nil || mixed.Usage.CostMicros != 2000000 {
+		t.Fatalf("calls after exhaustion changed the known window value or hid recorded usage: %+v", mixed)
 	}
 	short := quota.Window{LimitID: "codex", Role: "secondary", UsedPercent: 25, ResetAt: start + 18000000, WindowSeconds: 18000}
 	report = &quota.Report{Windows: []quota.Window{window, short}}

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -181,7 +183,18 @@ func (s *Store) ApplyUsageRepricing(ctx context.Context, token string, updates [
 	if token == "" || len(updates) > 2000 {
 		return UsageRepricingResult{}, errors.New("invalid usage repricing batch")
 	}
+	if s.driver == "postgres" {
+		// Disjoint batches can still touch the same account revision rows.
+		// Visit those accounts in one order without changing the caller's batch.
+		updates = slices.Clone(updates)
+		slices.SortFunc(updates, func(a, b UsageRepricingUpdate) int {
+			return cmp.Or(cmp.Compare(a.Record.AccountID, b.Record.AccountID), cmp.Compare(a.Record.ID, b.Record.ID))
+		})
+	}
 	return withStoreTransaction(s, ctx, nil, func(tx *storeTx) (UsageRepricingResult, error) {
+		if err := tx.lockUsageRepricingRows(ctx, updates); err != nil {
+			return UsageRepricingResult{}, err
+		}
 		var result UsageRepricingResult
 		for _, update := range updates {
 			if err := ctx.Err(); err != nil {
@@ -261,6 +274,32 @@ func (s *Store) ApplyUsageRepricing(ctx context.Context, token string, updates [
 		}
 		return result, nil
 	})
+}
+
+// Lock the complete batch before its first estimate insert updates the account
+// change revision. Otherwise a concurrent settlement can hold a later usage
+// row while waiting for that revision, inverting the repricing loop's order.
+func (tx *storeTx) lockUsageRepricingRows(ctx context.Context, updates []UsageRepricingUpdate) error {
+	if tx.store.driver != "postgres" || len(updates) == 0 {
+		return nil
+	}
+	args := make([]any, len(updates))
+	for i, update := range updates {
+		args[i] = update.Record.ID
+	}
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM usage_records WHERE id IN (`+marks+`) ORDER BY id FOR UPDATE`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 // EqualUsageRepricingRecords is useful for callers validating a whole preview,

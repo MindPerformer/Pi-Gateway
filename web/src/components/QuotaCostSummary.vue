@@ -27,6 +27,8 @@ const reasons: Record<string, string> = {
  missing_window: 'quota.costMissingWindow', missing_snapshot: 'quota.costMissingSnapshot',
  query_failed: 'quota.costQueryFailed', expired: 'quota.costExpired',
  no_consumption: 'quota.costNoConsumption',
+ credits: 'quota.costCredits', incomplete_history: 'quota.costIncompleteHistory',
+ low_usage: 'quota.costLowUsage', unpriced: 'quota.costUnpriced', no_usage: 'quota.costNoUsage',
 }
 const hint = computed(() => [
  props.cycleLabel,

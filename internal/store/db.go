@@ -28,6 +28,7 @@ type Store struct {
 	usageViewEpoch        atomic.Uint64
 	accountUsageRevisions sync.Map // account ID -> *atomic.Uint64
 	usageCoverage         usageCoverageState
+	accountSnapshots      accountUsageSnapshotCache
 }
 
 // AccountUsageRevision changes only when this account's retained usage changes.
@@ -425,7 +426,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
  created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at DESC);
-` + PricingSchemaSQL + UsageRepricingSchemaSQL + QuotaEstimateSchemaSQL + QuotaSpendSchemaSQL
+` + PricingSchemaSQL + UsageRepricingSchemaSQL + QuotaEstimateSchemaSQL + QuotaSpendSchemaSQL + accountUsageCacheSchemaSQL
 
 // migrate retries transient SQLite setup contention between starting processes.
 func (s *Store) migrate() error {
@@ -489,6 +490,9 @@ func (s *Store) migrateOnce() error {
 		if err := ensureColumns(ctx, conn, table, want); err != nil {
 			return err
 		}
+	}
+	if _, err := conn.ExecContext(ctx, sqliteAccountUsageCacheTriggers); err != nil {
+		return fmt.Errorf("store: migrate usage change index: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, proxyBindingSchema); err != nil {
 		return fmt.Errorf("store: migrate proxy bindings: %w", err)

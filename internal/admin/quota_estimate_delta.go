@@ -309,19 +309,54 @@ func (s *Server) tryPreviousWeeklySpend(ctx context.Context, accountID int64, wi
 		return
 	}
 	const slack = int64(5 * time.Minute / time.Millisecond)
-	points, err := s.quotaReadings(ctx, accountID, window.LimitID, window.Role, cost.StartAt-window.WindowSeconds*1000-slack, min(asOf, cost.StartAt+slack))
+	since, until := cost.StartAt-window.WindowSeconds*1000-slack, min(asOf, cost.StartAt+slack)
+	points, err := s.quotaReadings(ctx, accountID, window.LimitID, window.Role, since, until)
 	if err != nil {
 		cost.UnavailableReason = "query_failed"
 		return
 	}
+	if len(points) == 0 {
+		return
+	}
+	// Codex exposes exactly two slots. Use the recorded sibling even if
+	// that slot is absent from today's report; a dry historical bucket
+	// still constrains which calls can value the subscription.
+	siblingRole := quota.RolePrimary
+	if window.Role == quota.RolePrimary {
+		siblingRole = quota.RoleSecondary
+	}
+	sibling, err := s.quotaReadings(ctx, accountID, window.LimitID, siblingRole, since, until)
+	if err != nil {
+		cost.UnavailableReason = "query_failed"
+		return
+	}
+	siblingExpected := len(sibling) > 0
+	if report != nil && slices.ContainsFunc(report.Windows, func(w quota.Window) bool {
+		return w.LimitID == window.LimitID && w.Role == siblingRole
+	}) {
+		siblingExpected = true
+	}
+	pairs := make(map[int64]store.QuotaReading, len(sibling))
+	for _, p := range sibling {
+		pairs[p.At] = p
+	}
 	var anchor store.QuotaReading
+	var paired store.QuotaReading
 	for i := len(points) - 1; i >= 0; i-- {
 		p := points[i]
-		if p.WindowSeconds == window.WindowSeconds && p.At < p.ResetAt && p.ResetAt <= asOf && p.UsedPercent >= quotaEstimateFloor && p.UsedPercent < 100 &&
-			!p.HasBalance && math.Abs(float64(p.ResetAt-cost.StartAt)) <= float64(slack) {
-			anchor = p
-			break
+		if p.WindowSeconds != window.WindowSeconds || p.At >= p.ResetAt || p.ResetAt > asOf ||
+			p.UsedPercent < quotaEstimateFloor || p.UsedPercent >= 100 || p.HasBalance ||
+			math.Abs(float64(p.ResetAt-cost.StartAt)) > float64(slack) {
+			continue
 		}
+		other, matched := pairs[p.At]
+		// Readings are deduplicated independently. Fall back to a coherent
+		// older snapshot rather than mixing readings across a reset.
+		if siblingExpected && (!matched || other.HasBalance || other.ResetAt > 0 && other.ResetAt <= other.At) {
+			continue
+		}
+		anchor, paired = p, other
+		break
 	}
 	if anchor.At == 0 {
 		return
@@ -329,24 +364,11 @@ func (s *Server) tryPreviousWeeklySpend(ctx context.Context, accountID int64, wi
 	prior := window
 	prior.ResetAt, prior.UsedPercent = anchor.ResetAt, anchor.UsedPercent
 	historical := &quota.Report{FetchedAt: anchor.At, Windows: []quota.Window{prior}}
-	if report != nil {
-		for _, other := range report.Windows {
-			if other.LimitID != "codex" || other.Role == window.Role {
-				continue
-			}
-			// All buckets from a provider snapshot are written at the same time.
-			// Do not substitute today's short-window state for yesterday's.
-			readings, err := s.quotaReadings(ctx, accountID, other.LimitID, other.Role, anchor.At, anchor.At)
-			if err != nil {
-				cost.UnavailableReason = "query_failed"
-				return
-			}
-			if len(readings) != 1 || readings[0].HasBalance {
-				return
-			}
-			other.ResetAt, other.UsedPercent, other.WindowSeconds = readings[0].ResetAt, readings[0].UsedPercent, readings[0].WindowSeconds
-			historical.Windows = append(historical.Windows, other)
-		}
+	if siblingExpected {
+		historical.Windows = append(historical.Windows, quota.Window{
+			LimitID: window.LimitID, Role: siblingRole, ResetAt: paired.ResetAt,
+			UsedPercent: paired.UsedPercent, WindowSeconds: paired.WindowSeconds,
+		})
 	}
 	var fit quotaWindowCost
 	s.tryQuotaSpend(ctx, accountID, prior, historical, anchor.At, anchor.At, &fit)

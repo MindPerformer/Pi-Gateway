@@ -123,3 +123,69 @@ func TestWeeklyPartialHistoryCarriesAtThreePercentWithoutExtrapolating(t *testin
 	}
 
 }
+
+func TestPreviousWeeklyFitUsesPairedHistoricalBuckets(t *testing.T) {
+	const minute = int64(time.Minute / time.Millisecond)
+	const hour = 60 * minute
+	const week = 168 * hour
+	const reset = int64(1_800_000_000_000)
+	const start = reset - 24*hour
+	for _, tc := range []struct {
+		name      string
+		pct       float64
+		omitToday bool
+		want      bool
+	}{
+		{"deduplicated sibling", 55, false, true},
+		{"dry sibling omitted today", 100, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := accountsLatencyStore(t, false)
+			account := &store.Account{Name: "safe", AccountID: "safe", Enabled: true}
+			if err := db.CreateAccount(t.Context(), account); err != nil {
+				t.Fatal(err)
+			}
+			seedAccountCost(t, db, accountCostSeed{accountID: account.ID + 1, start: start - 1, completed: start, cost: ptr(10), outcome: "succeeded", sent: "sent"})
+			weekly := quota.Window{LimitID: "codex", Role: quota.RoleSecondary, Kind: quota.KindWeekly, WindowSeconds: 604800, ResetAt: reset}
+			short := quota.Window{LimitID: "codex", Role: quota.RolePrimary, Kind: quota.KindShortTerm, WindowSeconds: 18000, ResetAt: start + 3*hour, UsedPercent: tc.pct}
+			for i := 0; i <= 6; i++ {
+				at := start + int64(i)*minute
+				weekly.UsedPercent = 20 + float64(5*i)
+				raw, err := json.Marshal(quota.Snapshot{Report: &quota.Report{FetchedAt: at, Windows: []quota.Window{weekly, short}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = db.RecordQuotaSnapshotJSON(t.Context(), account.ID, string(raw)); err != nil {
+					t.Fatal(err)
+				}
+				if i < 6 {
+					seedAccountCost(t, db, accountCostSeed{accountID: account.ID, start: at + minute/2, completed: at + minute/2 + 1, cost: ptr(1_000_000), outcome: "succeeded", sent: "sent"})
+				}
+			}
+			sib, err := db.QuotaReadings(t.Context(), account.ID, "codex", quota.RolePrimary, start, start+6*minute)
+			if err != nil || len(sib) != 2 || sib[1].At != start+5*minute {
+				t.Fatalf("expected writer deduplication at minute 6: %+v (%v)", sib, err)
+			}
+			now := reset + hour
+			weekly.ResetAt, weekly.UsedPercent = reset+week, 3
+			short.ResetAt, short.UsedPercent = now+3*hour, 30
+			current := &quota.Report{FetchedAt: now, Windows: []quota.Window{weekly}}
+			if !tc.omitToday {
+				current.Windows = append(current.Windows, short)
+			}
+			seedAccountCost(t, db, accountCostSeed{accountID: account.ID, start: now - 10, completed: now - 1, cost: ptr(1_000_000), outcome: "succeeded", sent: "sent"})
+			s := &Server{store: db}
+			cost := s.buildQuotaWindowCostForReport(t.Context(), account.ID, weekly, current, now, now)
+			if cost.Usage == nil || cost.Usage.CostMicros != 1_000_000 {
+				t.Fatalf("observed spend changed: %+v", cost)
+			}
+			if tc.want {
+				if cost.EstimateSource != "history" || cost.EstimatedTotalUSD == nil || *cost.EstimatedTotalUSD != 20 || cost.PreviousAt != start+5*minute {
+					t.Fatalf("expected earlier paired estimate of $20, got %+v", cost)
+				}
+			} else if cost.EstimatedTotalUSD != nil {
+				t.Fatalf("historically dry sibling produced unsafe estimate: %+v", cost)
+			}
+		})
+	}
+}

@@ -15,6 +15,17 @@ import (
 // A smaller, rounded quota share is too coarse to extrapolate reliably.
 const quotaEstimateFloor = 5.0
 
+const codexWeeklySeconds int64 = 604800
+const quotaResetSlack = int64(5 * time.Minute / time.Millisecond)
+
+// A new weekly window may begin on the first use after the old one ended,
+// not exactly at expiration. Keep only non-overlapping history and bound
+// its age to one idle week; this is not a current-cycle measurement.
+func weeklyHistoryFollows(previousReset, currentStart int64) bool {
+	gap := currentStart - previousReset
+	return previousReset > 0 && gap >= -quotaResetSlack && gap <= codexWeeklySeconds*1000
+}
+
 func (s *Server) quotaPriceSnapshot() *pricing.Snapshot {
 	if s.pricing != nil {
 		if snapshot := s.pricing.APISnapshot(); snapshot != nil {
@@ -90,9 +101,7 @@ func (s *Server) buildQuotaWindowCostForReport(ctx context.Context, accountID in
 		case usage.Usage.UnpricedRequests > 0 || usage.Usage.CostMicros <= 0:
 			cost.UnavailableReason = "unpriced"
 		default:
-			total := float64(usage.Usage.CostMicros) / 1e6 * 100 / window.UsedPercent
-			base := float64(usage.BaseCostMicros) / 1e6 * 100 / window.UsedPercent
-			setQuotaEstimate(&cost, window.UsedPercent, total, base)
+			total, base := setQuotaWhole(&cost, window.UsedPercent, usage)
 			cost.EstimateSource = "current"
 			estimate := &store.QuotaEstimate{AccountID: accountID, LimitID: window.LimitID, Role: window.Role,
 				StartAt: cost.StartAt, ResetAt: window.ResetAt, AsOf: asOf, UsedPercent: window.UsedPercent,
@@ -162,6 +171,18 @@ func quotaEstimateMatchesCycle(previous *store.QuotaEstimate, window quota.Windo
 		previous.BaseTotalUSD >= 0 && !math.IsInf(previous.BaseTotalUSD, 0)
 }
 
+func quotaUsageSupportsWhole(usage *store.QuotaUsageCost, start int64) bool {
+	return usage.FirstOwnAt > 0 && usage.FirstOwnAt <= start &&
+		usage.Usage.PricedRequests > 0 && usage.Usage.UnpricedRequests == 0 && usage.Usage.CostMicros > 0
+}
+
+func setQuotaWhole(cost *quotaWindowCost, used float64, usage *store.QuotaUsageCost) (total, base float64) {
+	total = float64(usage.Usage.CostMicros) / 1e6 * 100 / used
+	base = float64(usage.BaseCostMicros) / 1e6 * 100 / used
+	setQuotaEstimate(cost, used, total, base)
+	return total, base
+}
+
 func setQuotaEstimate(cost *quotaWindowCost, used, total, base float64) {
 	remaining := total * (100 - used) / 100
 	cost.EstimatedTotalUSD, cost.EstimatedRemainingUSD = &total, &remaining
@@ -183,8 +204,17 @@ func (s *Server) carryQuotaEstimate(ctx context.Context, accountID int64, window
 	if previous == nil || window.WindowSeconds <= 0 ||
 		previous.ResetAt <= 0 || previous.AsOf <= 0 || previous.AsOf >= previous.ResetAt ||
 		previous.TotalUSD <= 0 || math.IsNaN(previous.TotalUSD) || math.IsInf(previous.TotalUSD, 0) ||
-		previous.BaseTotalUSD < 0 || math.IsNaN(previous.BaseTotalUSD) || math.IsInf(previous.BaseTotalUSD, 0) ||
-		math.Abs(float64(window.ResetAt-previous.ResetAt-window.WindowSeconds*1000)) > float64(5*time.Minute/time.Millisecond) {
+		previous.BaseTotalUSD < 0 || math.IsNaN(previous.BaseTotalUSD) || math.IsInf(previous.BaseTotalUSD, 0) {
+		return
+	}
+	duration := window.WindowSeconds * 1000
+	if window.LimitID == "codex" && quota.ClassifyWindow(window.WindowSeconds) == quota.KindWeekly {
+		if previous.ResetAt-previous.StartAt != duration || previous.AsOf < previous.StartAt ||
+			previous.AsOf >= cost.StartAt || previous.ResetAt > cost.AsOf ||
+			!weeklyHistoryFollows(previous.ResetAt, cost.StartAt) {
+			return
+		}
+	} else if math.Abs(float64(window.ResetAt-previous.ResetAt-duration)) > float64(quotaResetSlack) {
 		return
 	}
 	setQuotaEstimate(cost, window.UsedPercent, previous.TotalUSD, previous.BaseTotalUSD)

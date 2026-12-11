@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"pi-gateway/internal/pricing"
 	"pi-gateway/internal/quota"
 	"pi-gateway/internal/store"
 )
@@ -16,11 +15,11 @@ const quotaViewCacheTTL = 5 * time.Second
 const quotaViewCacheLimit = 512
 
 type quotaViewCacheKey struct {
-	account                                [32]byte
-	accountUsageRevision, usageViewEpoch     uint64
-	quotaCoverageRevision                   uint64
-	prices, quotaPrices                      *pricing.Snapshot
-	available                               bool
+	account                              [32]byte
+	accountUsageRevision, usageViewEpoch uint64
+	quotaCoverageRevision                uint64
+	prices, quotaPrices                  [32]byte
+	available                            bool
 }
 
 type quotaViewCacheEntry struct {
@@ -55,7 +54,7 @@ func (s *Server) quotaViewKey(account *store.Account) quotaViewCacheKey {
 	key := quotaViewCacheKey{
 		accountUsageRevision: s.store.AccountUsageRevision(account.ID),
 		usageViewEpoch:       s.store.UsageViewEpoch(),
-		quotaPrices:          s.quotaPriceSnapshot(),
+		quotaPrices:          s.quotaPriceSnapshot().ValuationKey(),
 		available:            s.accounts.QuotaClient() != nil,
 	}
 	if account.CodexLinked() {
@@ -63,7 +62,7 @@ func (s *Server) quotaViewKey(account *store.Account) quotaViewCacheKey {
 	}
 	copy(key.account[:], h.Sum(nil))
 	if s.pricing != nil {
-		key.prices = s.pricing.Snapshot()
+		key.prices = s.pricing.Snapshot().ValuationKey()
 	}
 	return key
 }

@@ -105,21 +105,24 @@ func (s *Server) buildQuotaWindowCostForReport(ctx context.Context, accountID in
 	}
 	if cost.UnavailableReason == "low_usage" || cost.UnavailableReason == "no_usage" {
 		s.carryQuotaEstimate(ctx, accountID, window, &cost)
+		if cost.UnavailableReason == "low_usage" || cost.UnavailableReason == "no_usage" {
+			s.tryPreviousWeeklySpend(ctx, accountID, window, report, asOf, &cost)
+		}
 	}
 	if cost.UnavailableReason == "incomplete_history" || cost.UnavailableReason == "credits" {
-		s.recoverQuotaEstimate(ctx, accountID, window, report, asOf, now, &cost)
+		s.recoverQuotaEstimate(ctx, accountID, window, report, asOf, now, &cost, expectedRefresh...)
 	}
 	return cost
 }
 
-func (s *Server) recoverQuotaEstimate(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf, now int64, cost *quotaWindowCost) {
+func (s *Server) recoverQuotaEstimate(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf, now int64, cost *quotaWindowCost, expectedRefresh ...string) {
 	carried, err := s.carryExhaustedQuotaEstimate(ctx, accountID, window, report, asOf, cost)
 	if err != nil {
 		cost.UnavailableReason = "query_failed"
 		return
 	}
 	if !carried {
-		s.tryQuotaSpend(ctx, accountID, window, report, asOf, now, cost)
+		s.tryQuotaSpend(ctx, accountID, window, report, asOf, now, cost, expectedRefresh...)
 	}
 }
 
@@ -177,7 +180,11 @@ func (s *Server) carryQuotaEstimate(ctx context.Context, accountID int64, window
 		cost.UnavailableReason = "query_failed"
 		return
 	}
-	if previous == nil || window.ResetAt-previous.ResetAt <= max(int64(time.Minute/time.Millisecond), window.WindowSeconds*500) {
+	if previous == nil || window.WindowSeconds <= 0 ||
+		previous.ResetAt <= 0 || previous.AsOf <= 0 || previous.AsOf >= previous.ResetAt ||
+		previous.TotalUSD <= 0 || math.IsNaN(previous.TotalUSD) || math.IsInf(previous.TotalUSD, 0) ||
+		previous.BaseTotalUSD < 0 || math.IsNaN(previous.BaseTotalUSD) || math.IsInf(previous.BaseTotalUSD, 0) ||
+		math.Abs(float64(window.ResetAt-previous.ResetAt-window.WindowSeconds*1000)) > float64(5*time.Minute/time.Millisecond) {
 		return
 	}
 	setQuotaEstimate(cost, window.UsedPercent, previous.TotalUSD, previous.BaseTotalUSD)

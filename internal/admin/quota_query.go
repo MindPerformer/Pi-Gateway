@@ -41,7 +41,7 @@ func (s *Server) prepareQuotaQuery(ctx context.Context, account *store.Account) 
 	var price func(store.UsageRecord) (int64, int64, bool)
 	var key store.AccountUsageSnapshotKey
 	if s.pricing != nil {
-		key.Prices = s.pricing.Snapshot()
+		key.Prices = s.pricing.Snapshot().ValuationKey()
 	}
 	var since int64
 	if account.CodexLinked() {
@@ -49,17 +49,17 @@ func (s *Server) prepareQuotaQuery(ctx context.Context, account *store.Account) 
 			asOf := quotaSnapshotTime(account, snapshot.Report)
 			since = quotaUsageSince(snapshot.Report, asOf)
 			quotaPrices := s.quotaPriceSnapshot()
-			key.QuotaPrices = quotaPrices
+			key.QuotaPrices = quotaPrices.ValuationKey()
 			price = newQuotaRecordPricer(quotaPrices)
 		}
 	}
 	currentKey := func() store.AccountUsageSnapshotKey {
 		var current store.AccountUsageSnapshotKey
 		if s.pricing != nil {
-			current.Prices = s.pricing.Snapshot()
+			current.Prices = s.pricing.Snapshot().ValuationKey()
 		}
 		if price != nil {
-			current.QuotaPrices = s.quotaPriceSnapshot()
+			current.QuotaPrices = s.quotaPriceSnapshot().ValuationKey()
 		}
 		return current
 	}

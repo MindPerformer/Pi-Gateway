@@ -1,6 +1,8 @@
 package pricing
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"sort"
@@ -42,6 +44,7 @@ type ModelPrice struct {
 // Snapshot owns its catalog. Neither callers' input nor returned values alias it.
 type Snapshot struct {
 	version      string
+	valuationKey [32]byte
 	models       []ModelPrice
 	index        map[string]int
 	builtinIndex map[string]int
@@ -160,9 +163,26 @@ func NewSnapshot(version string, models []ModelPrice) (*Snapshot, error) {
 			}
 		}
 	}
+	// Administrative revisions include sync metadata and do not necessarily
+	// alter valuation. Normalize ordering without mutating the published catalog.
+	canonical := append([]ModelPrice(nil), s.models...)
+	sort.Slice(canonical, func(i, j int) bool { return canonical[i].Model < canonical[j].Model })
+	encoded, err := json.Marshal(canonical)
+	if err != nil {
+		return nil, err
+	}
+	s.valuationKey = sha256.Sum256(encoded)
 	// Aliases point directly to a model, never to another alias. Rejecting all
 	// name collisions also rejects cycles such as A aliases B / B aliases A.
 	return s, nil
+}
+
+// ValuationKey identifies the catalog contents, independently of admin revision.
+func (s *Snapshot) ValuationKey() [32]byte {
+	if s == nil {
+		return [32]byte{}
+	}
+	return s.valuationKey
 }
 
 func (s *Snapshot) Version() string {

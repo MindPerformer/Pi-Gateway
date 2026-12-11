@@ -26,7 +26,7 @@ type quotaSpendEstimate struct {
 // When a gateway joined partway through a long cycle, paired quota readings
 // can still explain the cost of a quota point. Match Magpie's window_spend
 // gates rather than dividing a partial log by the entire used share.
-func (s *Server) tryQuotaSpend(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf, now int64, cost *quotaWindowCost) {
+func (s *Server) tryQuotaSpend(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf, now int64, cost *quotaWindowCost, expectedRefresh ...string) {
 	if window.LimitID != "codex" || window.WindowSeconds > 0 && window.WindowSeconds <= 18000 ||
 		asOf <= 0 || asOf > now || window.ResetAt > 0 && (window.ResetAt <= asOf || window.ResetAt <= now) ||
 		math.IsNaN(window.UsedPercent) || math.IsInf(window.UsedPercent, 0) || window.UsedPercent < 0 || window.UsedPercent > 100 ||
@@ -85,7 +85,19 @@ func (s *Server) tryQuotaSpend(ctx context.Context, accountID int64, window quot
 		cost.Usage = &usage.Usage
 		cost.StartAt = estimate.since
 	}
-	// Magpie carries window Holds across resets, not a fitted WindowSpend.
+	// Preserve a fully validated weekly fit through the next reset, but
+	// never turn a clipped (potentially paid) or unknown-window fit into a hold.
+	if !mixed && window.WindowSeconds == 604800 && window.UsedPercent >= quotaEstimateFloor && window.UsedPercent < 100 &&
+		cost.StartAt == window.ResetAt-window.WindowSeconds*1000 && cost.StartAt > 0 &&
+		len(expectedRefresh) > 0 && expectedRefresh[0] != "" {
+		previous, err := s.quotaEstimate(ctx, accountID, window.LimitID, window.Role)
+		// A fit must not overwrite a saved value for the same window.
+		if err == nil && (previous == nil || previous.ResetAt < cost.StartAt+int64(5*time.Minute/time.Millisecond)) {
+			s.persistQuotaEstimate(ctx, &store.QuotaEstimate{AccountID: accountID, LimitID: window.LimitID, Role: window.Role,
+				StartAt: cost.StartAt, ResetAt: window.ResetAt, AsOf: asOf, UsedPercent: window.UsedPercent,
+				TotalUSD: estimate.total, BaseTotalUSD: estimate.base, ExpectedRefreshToken: expectedRefresh[0]})
+		}
+	}
 }
 
 func quotaSpendBefore(points []store.QuotaReading, calls []quotaSpendCall, firstMixed int64) ([]store.QuotaReading, []quotaSpendCall) {
@@ -287,4 +299,89 @@ func fitQuotaSpend(points []store.QuotaReading, calls []quotaSpendCall) (*quotaS
 		return nil, "unsteady"
 	}
 	return &quotaSpendEstimate{total: whole, base: 100 * baseSpent / used, since: points[0].At}, ""
+}
+
+// Existing installations may have full evidence of a previous weekly fit but
+// no saved estimate. Reconstruct only the adjacent cycle, using the same fit
+// and paid-usage checks. Do not infer a whole from the new cycle's rounded 3%.
+func (s *Server) tryPreviousWeeklySpend(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf int64, cost *quotaWindowCost) {
+	if window.LimitID != "codex" || window.WindowSeconds != 604800 || asOf < cost.StartAt || quotaHasPaidBalance(report) {
+		return
+	}
+	const slack = int64(5 * time.Minute / time.Millisecond)
+	since, until := cost.StartAt-window.WindowSeconds*1000-slack, min(asOf, cost.StartAt+slack)
+	points, err := s.quotaReadings(ctx, accountID, window.LimitID, window.Role, since, until)
+	if err != nil {
+		cost.UnavailableReason = "query_failed"
+		return
+	}
+	if len(points) == 0 {
+		return
+	}
+	// Codex exposes exactly two slots. Use the recorded sibling even if
+	// that slot is absent from today's report; a dry historical bucket
+	// still constrains which calls can value the subscription.
+	siblingRole := quota.RolePrimary
+	if window.Role == quota.RolePrimary {
+		siblingRole = quota.RoleSecondary
+	}
+	sibling, err := s.quotaReadings(ctx, accountID, window.LimitID, siblingRole, since, until)
+	if err != nil {
+		cost.UnavailableReason = "query_failed"
+		return
+	}
+	siblingExpected := len(sibling) > 0
+	if report != nil && slices.ContainsFunc(report.Windows, func(w quota.Window) bool {
+		return w.LimitID == window.LimitID && w.Role == siblingRole
+	}) {
+		siblingExpected = true
+	}
+	pairs := make(map[int64]store.QuotaReading, len(sibling))
+	for _, p := range sibling {
+		pairs[p.At] = p
+	}
+	var anchor store.QuotaReading
+	var paired store.QuotaReading
+	for i := len(points) - 1; i >= 0; i-- {
+		p := points[i]
+		if p.WindowSeconds != window.WindowSeconds || p.At >= p.ResetAt || p.ResetAt > asOf ||
+			p.UsedPercent < quotaEstimateFloor || p.UsedPercent >= 100 || p.HasBalance ||
+			math.Abs(float64(p.ResetAt-cost.StartAt)) > float64(slack) {
+			continue
+		}
+		other, matched := pairs[p.At]
+		// Readings are deduplicated independently. Fall back to a coherent
+		// older snapshot rather than mixing readings across a reset.
+		if siblingExpected && (!matched || other.HasBalance || other.ResetAt > 0 && other.ResetAt <= other.At) {
+			continue
+		}
+		anchor, paired = p, other
+		break
+	}
+	if anchor.At == 0 {
+		return
+	}
+	prior := window
+	prior.ResetAt, prior.UsedPercent = anchor.ResetAt, anchor.UsedPercent
+	historical := &quota.Report{FetchedAt: anchor.At, Windows: []quota.Window{prior}}
+	if siblingExpected {
+		historical.Windows = append(historical.Windows, quota.Window{
+			LimitID: window.LimitID, Role: siblingRole, ResetAt: paired.ResetAt,
+			UsedPercent: paired.UsedPercent, WindowSeconds: paired.WindowSeconds,
+		})
+	}
+	var fit quotaWindowCost
+	s.tryQuotaSpend(ctx, accountID, prior, historical, anchor.At, anchor.At, &fit)
+	if fit.EstimatedTotalUSD == nil {
+		if fit.UnavailableReason == "query_failed" {
+			cost.UnavailableReason = "query_failed"
+		}
+		return
+	}
+	base := *fit.EstimatedTotalUSD
+	if fit.EstimatedBaseTotalUSD != nil {
+		base = *fit.EstimatedBaseTotalUSD
+	}
+	setQuotaEstimate(cost, window.UsedPercent, *fit.EstimatedTotalUSD, base)
+	cost.EstimateSource, cost.EstimateMethod, cost.PreviousAt, cost.UnavailableReason = "history", "delta", anchor.At, ""
 }

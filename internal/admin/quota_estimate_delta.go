@@ -87,7 +87,7 @@ func (s *Server) tryQuotaSpend(ctx context.Context, accountID int64, window quot
 	}
 	// Preserve a fully validated weekly fit through the next reset, but
 	// never turn a clipped (potentially paid) or unknown-window fit into a hold.
-	if !mixed && window.WindowSeconds == 604800 && window.UsedPercent >= quotaEstimateFloor && window.UsedPercent < 100 &&
+	if !mixed && quota.ClassifyWindow(window.WindowSeconds) == quota.KindWeekly && window.UsedPercent >= quotaEstimateFloor && window.UsedPercent < 100 &&
 		cost.StartAt == window.ResetAt-window.WindowSeconds*1000 && cost.StartAt > 0 &&
 		len(expectedRefresh) > 0 && expectedRefresh[0] != "" {
 		previous, err := s.quotaEstimate(ctx, accountID, window.LimitID, window.Role)
@@ -305,11 +305,11 @@ func fitQuotaSpend(points []store.QuotaReading, calls []quotaSpendCall) (*quotaS
 // no saved estimate. Reconstruct only the adjacent cycle, using the same fit
 // and paid-usage checks. Do not infer a whole from the new cycle's rounded 3%.
 func (s *Server) tryPreviousWeeklySpend(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf int64, cost *quotaWindowCost) {
-	if window.LimitID != "codex" || window.WindowSeconds != 604800 || asOf < cost.StartAt || quotaHasPaidBalance(report) {
+	if window.LimitID != "codex" || quota.ClassifyWindow(window.WindowSeconds) != quota.KindWeekly || asOf < cost.StartAt || quotaHasPaidBalance(report) {
 		return
 	}
-	const slack = int64(5 * time.Minute / time.Millisecond)
-	since, until := cost.StartAt-window.WindowSeconds*1000-slack, min(asOf, cost.StartAt+slack)
+	// One week's cycle plus at most one idle week before the next start.
+	since, until := cost.StartAt-(window.WindowSeconds+codexWeeklySeconds)*1000-quotaResetSlack, min(asOf, cost.StartAt)
 	points, err := s.quotaReadings(ctx, accountID, window.LimitID, window.Role, since, until)
 	if err != nil {
 		cost.UnavailableReason = "query_failed"
@@ -346,7 +346,7 @@ func (s *Server) tryPreviousWeeklySpend(ctx context.Context, accountID int64, wi
 		p := points[i]
 		if p.WindowSeconds != window.WindowSeconds || p.At >= p.ResetAt || p.ResetAt > asOf ||
 			p.UsedPercent < quotaEstimateFloor || p.UsedPercent >= 100 || p.HasBalance ||
-			math.Abs(float64(p.ResetAt-cost.StartAt)) > float64(slack) {
+			!weeklyHistoryFollows(p.ResetAt, cost.StartAt) {
 			continue
 		}
 		other, matched := pairs[p.At]
@@ -371,7 +371,27 @@ func (s *Server) tryPreviousWeeklySpend(ctx context.Context, accountID int64, wi
 		})
 	}
 	var fit quotaWindowCost
-	s.tryQuotaSpend(ctx, accountID, prior, historical, anchor.At, anchor.At, &fit)
+	start := prior.ResetAt - prior.WindowSeconds*1000
+	// Older installs only saved a full-window estimate when opening the
+	// account page. A clean, complete archived bill can be reconstructed
+	// even if there are too few readings to fit a delta.
+	balanceSeen := func(p store.QuotaReading) bool {
+		return p.At >= start && p.At <= anchor.At && p.HasBalance
+	}
+	inCycle := slices.DeleteFunc(slices.Clone(points), func(p store.QuotaReading) bool {
+		return p.At < start || p.At > anchor.At
+	})
+	if len(quotaCycleReadings(inCycle, anchor)) == len(inCycle) &&
+		anchor.At >= start && !slices.ContainsFunc(inCycle, balanceSeen) && !slices.ContainsFunc(sibling, balanceSeen) {
+		err = s.tryPreviousWeeklyWhole(ctx, accountID, prior, historical, start, &fit)
+		if err != nil {
+			cost.UnavailableReason = "query_failed"
+			return
+		}
+	}
+	if fit.EstimatedTotalUSD == nil {
+		s.tryQuotaSpend(ctx, accountID, prior, historical, anchor.At, anchor.At, &fit)
+	}
 	if fit.EstimatedTotalUSD == nil {
 		if fit.UnavailableReason == "query_failed" {
 			cost.UnavailableReason = "query_failed"
@@ -383,5 +403,25 @@ func (s *Server) tryPreviousWeeklySpend(ctx context.Context, accountID int64, wi
 		base = *fit.EstimatedBaseTotalUSD
 	}
 	setQuotaEstimate(cost, window.UsedPercent, *fit.EstimatedTotalUSD, base)
-	cost.EstimateSource, cost.EstimateMethod, cost.PreviousAt, cost.UnavailableReason = "history", "delta", anchor.At, ""
+	cost.EstimateSource, cost.EstimateMethod, cost.PreviousAt, cost.UnavailableReason = "history", fit.EstimateMethod, anchor.At, ""
+}
+
+func (s *Server) tryPreviousWeeklyWhole(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, start int64, fit *quotaWindowCost) error {
+	asOf := report.FetchedAt
+	var calls []quotaConsumedCall
+	usage, err := s.quotaUsage(ctx, accountID, store.UsageRange{Start: start, End: asOf}, asOf, func(call store.QuotaUsageCall) {
+		calls = append(calls, quotaConsumedCall{at: call.At, answered: call.StatusCode < 400})
+	})
+	if err != nil {
+		return err
+	}
+	if !quotaUsageSupportsWhole(usage, start) {
+		return nil
+	}
+	mixed, err := s.quotaPaidAfterExhaustion(ctx, accountID, window, report, asOf, calls)
+	if err != nil || mixed {
+		return err
+	}
+	setQuotaWhole(fit, window.UsedPercent, usage)
+	return nil
 }

@@ -253,18 +253,18 @@ func TestResolveCodexClientVersionCacheExpiresAfterOneHour(t *testing.T) {
 		t.Run("configured_"+configured, func(t *testing.T) {
 			var calls atomic.Int64
 			manager, clock := newCodexVersionTestManager(t, "", func(*http.Request) (*http.Response, error) {
-				return codexVersionTestRelease(fmt.Sprintf("0.%d.0", 160+calls.Add(1))), nil
+				return codexVersionTestRelease(fmt.Sprintf("0.%d.0", 177+calls.Add(1))), nil
 			})
 			for _, step := range []struct {
 				advance time.Duration
 				want    string
 				calls   int64
 			}{
-				{0, "0.161.0", 1},
-				{0, "0.161.0", 1},
-				{time.Hour - time.Nanosecond, "0.161.0", 1},
-				{time.Nanosecond, "0.162.0", 2},
-				{0, "0.162.0", 2},
+				{0, "0.178.0", 1},
+				{0, "0.178.0", 1},
+				{time.Hour - time.Nanosecond, "0.178.0", 1},
+				{time.Nanosecond, "0.179.0", 2},
+				{0, "0.179.0", 2},
 			} {
 				clock.advance(step.advance)
 				got, err := manager.resolveCodexClientVersion(context.Background(), configured, "")
@@ -283,11 +283,11 @@ func TestResolveCodexClientVersionFailureBackoffAndRecovery(t *testing.T) {
 		case 1:
 			return codexVersionTestResponse(http.StatusBadGateway, "response-body-secret"), nil
 		case 2:
-			return codexVersionTestRelease("0.161.0"), nil
+			return codexVersionTestRelease("0.178.0"), nil
 		case 3:
 			return nil, errors.New("raw-transport-error")
 		default:
-			return codexVersionTestRelease("0.162.0"), nil
+			return codexVersionTestRelease("0.179.0"), nil
 		}
 	})
 	for _, step := range []struct {
@@ -298,10 +298,10 @@ func TestResolveCodexClientVersionFailureBackoffAndRecovery(t *testing.T) {
 	}{
 		{"first_failure_fallback", 0, config.DefaultCodexClientVersion, 1},
 		{"initial_backoff", time.Minute - time.Nanosecond, config.DefaultCodexClientVersion, 1},
-		{"initial_recovery", time.Nanosecond, "0.161.0", 2},
-		{"failure_keeps_success", time.Hour, "0.161.0", 3},
-		{"success_backoff", time.Minute - time.Nanosecond, "0.161.0", 3},
-		{"later_recovery", time.Nanosecond, "0.162.0", 4},
+		{"initial_recovery", time.Nanosecond, "0.178.0", 2},
+		{"failure_keeps_success", time.Hour, "0.178.0", 3},
+		{"success_backoff", time.Minute - time.Nanosecond, "0.178.0", 3},
+		{"later_recovery", time.Nanosecond, "0.179.0", 4},
 	} {
 		t.Run(step.name, func(t *testing.T) {
 			clock.advance(step.advance)
@@ -316,11 +316,11 @@ func TestResolveCodexClientVersionFailureBackoffAndRecovery(t *testing.T) {
 func TestResolveCodexClientVersionNeverDowngrades(t *testing.T) {
 	steps := []struct{ release, want string }{
 		{"0.159.999", config.DefaultCodexClientVersion},
-		{"0.160.9", "0.160.9"},
-		{"0.160.10", "0.160.10"},
-		{"0.160.2", "0.160.10"},
-		{"0.161.0", "0.161.0"},
-		{"0.99.999", "0.161.0"},
+		{"0.177.9", "0.177.9"},
+		{"0.177.10", "0.177.10"},
+		{"0.177.2", "0.177.10"},
+		{"0.178.0", "0.178.0"},
+		{"0.99.999", "0.178.0"},
 		{"1.9.99", "1.9.99"},
 		{"1.10.0", "1.10.0"},
 		{"1.9.999", "1.10.0"},
@@ -411,7 +411,7 @@ func TestResolveCodexClientVersionConcurrentRequestsCoalesce(t *testing.T) {
 		}
 		select {
 		case <-release:
-			return codexVersionTestRelease("0.161.0"), nil
+			return codexVersionTestRelease("0.178.0"), nil
 		case <-r.Context().Done():
 			return nil, r.Context().Err()
 		}
@@ -432,7 +432,7 @@ func TestResolveCodexClientVersionConcurrentRequestsCoalesce(t *testing.T) {
 	releaseAll()
 	for _, result := range results {
 		got := receiveCodexVersionTest(t, result)
-		if got.err != nil || got.version != "0.161.0" {
+		if got.err != nil || got.version != "0.178.0" {
 			t.Fatalf("concurrent result=%+v", got)
 		}
 	}
@@ -452,7 +452,7 @@ func TestResolveCodexClientVersionCanceledWaiterDoesNotCancelLeader(t *testing.T
 		}
 		select {
 		case <-release:
-			return codexVersionTestRelease("0.161.0"), nil
+			return codexVersionTestRelease("0.178.0"), nil
 		case <-r.Context().Done():
 			return nil, r.Context().Err()
 		}
@@ -476,16 +476,16 @@ func TestResolveCodexClientVersionCanceledWaiterDoesNotCancelLeader(t *testing.T
 		t.Fatal("canceling a waiter modified the cache or interrupted the leader")
 	}
 	releaseAll()
-	if got := receiveCodexVersionTest(t, leader); got.err != nil || got.version != "0.161.0" {
+	if got := receiveCodexVersionTest(t, leader); got.err != nil || got.version != "0.178.0" {
 		t.Fatalf("leader=%+v", got)
 	}
-	if got, err := manager.resolveCodexClientVersion(context.Background(), config.AutoCodexClientVersion, ""); err != nil || got != "0.161.0" || calls.Load() != 1 {
+	if got, err := manager.resolveCodexClientVersion(context.Background(), config.AutoCodexClientVersion, ""); err != nil || got != "0.178.0" || calls.Load() != 1 {
 		t.Fatalf("success was not cached: %q %v calls=%d", got, err, calls.Load())
 	}
 }
 
 func TestResolveCodexClientVersionCanceledLeaderAllowsWaiterRetry(t *testing.T) {
-	for _, cached := range []string{"", "0.161.0"} {
+	for _, cached := range []string{"", "0.178.0"} {
 		t.Run("previous_"+cached, func(t *testing.T) { testResolveCodexClientVersionCanceledLeaderAllowsWaiterRetryPhase1(t, &cached) })
 	}
 }
@@ -494,7 +494,7 @@ func TestResolveCodexClientVersionAlreadyCanceled(t *testing.T) {
 	var calls atomic.Int64
 	manager, _ := newCodexVersionTestManager(t, "", func(*http.Request) (*http.Response, error) {
 		calls.Add(1)
-		return codexVersionTestRelease("0.161.0"), nil
+		return codexVersionTestRelease("0.178.0"), nil
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -577,7 +577,7 @@ func TestResolveCodexClientVersionRequestTimeoutIsFiveSeconds(t *testing.T) {
 			close(serverStopped)
 			return
 		}
-		_, _ = io.WriteString(w, `{"tag_name":"rust-v0.161.0"}`)
+		_, _ = io.WriteString(w, `{"tag_name":"rust-v0.178.0"}`)
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -611,13 +611,13 @@ func TestResolveCodexClientVersionRequestTimeoutIsFiveSeconds(t *testing.T) {
 		t.Fatalf("body timeout did not respect retry backoff: %q %v calls=%d", got, err, calls.Load())
 	}
 	clock.advance(time.Nanosecond)
-	if got, err := manager.resolveCodexClientVersion(context.Background(), config.AutoCodexClientVersion, ""); err != nil || got != "0.161.0" || calls.Load() != 2 {
+	if got, err := manager.resolveCodexClientVersion(context.Background(), config.AutoCodexClientVersion, ""); err != nil || got != "0.178.0" || calls.Load() != 2 {
 		t.Fatalf("body timeout did not recover after one minute: %q %v calls=%d", got, err, calls.Load())
 	}
 }
 
 func TestResolveCodexClientVersionBodyCancellationAllowsWaiterRetry(t *testing.T) {
-	for _, cached := range []string{"", "0.161.0"} {
+	for _, cached := range []string{"", "0.178.0"} {
 		t.Run("previous_"+cached, func(t *testing.T) { testResolveCodexClientVersionBodyCancellationAllowsWaiterRetryPhase1(t, &cached) })
 	}
 }
@@ -633,7 +633,7 @@ func TestFetchLatestCodexClientVersionSelectedProxyAndCredentialBoundary(t *test
 		reportTestFailure(t, r.Method != http.MethodGet || r.URL.Path != "/repos/openai/codex/releases/latest" || r.URL.RawQuery != "" || r.Header.Get("Proxy-Authorization") != "", func() {
 			t.Errorf("incorrect public release request: %s %s", r.Method, r.URL)
 		})
-		_, _ = io.WriteString(w, `{"tag_name":"rust-v0.161.0"}`)
+		_, _ = io.WriteString(w, `{"tag_name":"rust-v0.178.0"}`)
 	}))
 	defer target.Close()
 	targetURL, err := url.Parse(target.URL)
@@ -680,7 +680,7 @@ func TestFetchLatestCodexClientVersionSelectedProxyAndCredentialBoundary(t *test
 	})
 	manager := &Manager{factory: factory}
 	got, err := manager.fetchLatestCodexClientVersion(context.Background(), proxyURL.String())
-	reportTestFailure(t, err != nil || got != "0.161.0" || targetCalls.Load() != 1 || proxyCalls.Load() != 1 || directCalls.Load() != 0, func() {
+	reportTestFailure(t, err != nil || got != "0.178.0" || targetCalls.Load() != 1 || proxyCalls.Load() != 1 || directCalls.Load() != 0, func() {
 		t.Fatalf("version=%q err=%v target=%d proxy=%d direct=%d", got, err, targetCalls.Load(), proxyCalls.Load(), directCalls.Load())
 	})
 	requireDataCondition(t, !(client.Jar != jar || len(client.Jar.Cookies(publicURL)) != 1), "release lookup mutated the shared client's cookie jar")
@@ -766,7 +766,7 @@ func testResolveCodexClientVersionCanceledLeaderAllowsWaiterRetryPhase1(t *testi
 		close(retryStarted)
 		select {
 		case <-release:
-			return codexVersionTestRelease("0.162.0"), nil
+			return codexVersionTestRelease("0.179.0"), nil
 		case <-r.Context().Done():
 			return nil, r.Context().Err()
 		}
@@ -797,11 +797,11 @@ func testResolveCodexClientVersionCanceledLeaderAllowsWaiterRetryPhase1(t *testi
 	releaseAll()
 	{
 		got := receiveCodexVersionTest(t, result)
-		requireDataTruef(t, !(got.err != nil || got.version != "0.162.0"), "retrying waiter=%+v", got)
+		requireDataTruef(t, !(got.err != nil || got.version != "0.179.0"), "retrying waiter=%+v", got)
 	}
 	{
 		got, err := manager.resolveCodexClientVersion(context.Background(), config.AutoCodexClientVersion, "")
-		reportTestFailure(t, err != nil || got != "0.162.0" || calls.Load() != 2, func() {
+		reportTestFailure(t, err != nil || got != "0.179.0" || calls.Load() != 2, func() {
 			t.Fatalf("retry result not cached: %q %v calls=%d", got, err, calls.Load())
 		})
 	}
@@ -824,7 +824,7 @@ func testResolveCodexClientVersionBodyCancellationAllowsWaiterRetryPhase1(t *tes
 		}
 		select {
 		case <-releaseRetry:
-			_, _ = io.WriteString(w, `{"tag_name":"rust-v0.162.0"}`)
+			_, _ = io.WriteString(w, `{"tag_name":"rust-v0.179.0"}`)
 		case <-r.Context().Done():
 		}
 	})
@@ -858,11 +858,11 @@ func testResolveCodexClientVersionBodyCancellationAllowsWaiterRetryPhase1(t *tes
 	releaseAll()
 	{
 		got := receiveCodexVersionTest(t, result)
-		requireDataTruef(t, !(got.err != nil || got.version != "0.162.0"), "waiter could not finish reading the retried body: %+v", got)
+		requireDataTruef(t, !(got.err != nil || got.version != "0.179.0"), "waiter could not finish reading the retried body: %+v", got)
 	}
 	{
 		got, err := manager.resolveCodexClientVersion(context.Background(), config.AutoCodexClientVersion, "")
-		reportTestFailure(t, err != nil || got != "0.162.0" || calls.Load() != 2, func() {
+		reportTestFailure(t, err != nil || got != "0.179.0" || calls.Load() != 2, func() {
 			t.Fatalf("retried body result not cached: %q %v calls=%d", got, err, calls.Load())
 		})
 	}

@@ -53,7 +53,9 @@ Codex 在普通 Responses 请求末尾发送 `compaction_trigger` 时，网关�
 不发送普通生成的 stream、store、tools、tool_choice、reasoning 和 include。
 上游压缩结果的整个 `output` 窗口及 `encrypted_content` 原样保留；下一轮使用返回的
 窗口加新消息作为完整 input，不使用网关包装响应的 ID 作为 `previous_response_id`。
-压缩操作目前要求完整历史，带 `previous_response_id` 的请求会明确返回 400。
+压缩操作要求完整历史。HTTP 压缩带 `previous_response_id` 仍返回 400；
+WebSocket 上带有效格式父响应 ID 的 `compaction_trigger` 返回可重试的 `previous_response_not_found`，
+兼容客户端重连后重发完整输入。网关不会直接丢弃父响应 ID 或把增量内容发给压缩模型。
 在线设置 → 模型与推理中提供“模拟压缩”和独立的“压缩模型”，默认开启模拟压缩、
 默认模型为 `gpt-6-luna`；旧数据库未保存这些字段时也使用该默认值。模型可从本地缓存目录
 选择或手动输入，保存后立即生效并持久化。三种模式：

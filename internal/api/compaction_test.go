@@ -230,6 +230,83 @@ func TestCompactionWSReturnsItems(t *testing.T) {
 	}
 }
 
+// Codex treats previous_response_not_found as a retryable socket failure. The
+// compact endpoint must receive only the replayed complete history, never a delta.
+func TestCompactionWebSocketDeltaRequestsFullReplay(t *testing.T) {
+	var calls atomic.Int32
+	h := newHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if !strings.HasSuffix(r.URL.Path, "/compact") {
+			t.Errorf("unexpected upstream path: %s", r.URL.Path)
+		}
+		var body struct {
+			Input    json.RawMessage `json:"input"`
+			Previous json.RawMessage `json:"previous_response_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Previous) != 0 ||
+			!bytes.Contains(body.Input, []byte("Keep the task requirements")) || bytes.Contains(body.Input, []byte("compaction_trigger")) {
+			t.Errorf("upstream did not receive the complete compact request: %s, %v", body.Input, err)
+		}
+		_, _ = io.WriteString(w, compactFixture)
+	}), "websocket-cached")
+	setCompactionMode(t, h, "off")
+	dial := func() *websocket.Conn {
+		t.Helper()
+		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(h.server.URL, "http")+"/v1/responses", http.Header{"Authorization": {"Bearer " + h.key}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		return conn
+	}
+	first := dial()
+	for _, tc := range []struct{ payload, code string }{
+		{`{"type":"response.create","model":"test","input":[{"type":"compaction_trigger"}],"previous_response_id":42}`, "invalid_compaction_request"},
+		{`{"type":"response.create","model":"test","input":[{"type":"compaction_trigger"},{"role":"user","content":"hi"}],"previous_response_id":"resp_old"}`, "invalid_compaction_request"},
+		{`{"type":"response.create","model":"test","input":[{"type":"compaction_trigger"}],"previous_response_id":"resp_old"}`, "previous_response_not_found"},
+	} {
+		if err := first.WriteMessage(websocket.TextMessage, []byte(tc.payload)); err != nil {
+			t.Fatal(err)
+		}
+		var frame struct {
+			Type   string `json:"type"`
+			Status int    `json:"status"`
+			Error  struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if err := first.ReadJSON(&frame); err != nil || frame.Type != "error" || frame.Status != 400 || frame.Error.Code != tc.code {
+			t.Fatalf("unexpected WS rejection: %#v, %v; want %s", frame, err, tc.code)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatal("the incomplete compaction reached upstream")
+	}
+	_ = first.Close()
+
+	replay := dial()
+	if err := replay.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"test","input":`+compactHistory+`}`)); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		var frame map[string]any
+		if err := replay.ReadJSON(&frame); err != nil {
+			t.Fatal(err)
+		}
+		if frame["type"] == "error" {
+			t.Fatalf("full replay failed: %v", frame)
+		}
+		if frame["type"] == "response.completed" {
+			assertCompactOutput(t, frame["response"].(map[string]any), false)
+			break
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("upstream compact requests = %d, want 1", calls.Load())
+	}
+}
+
 func TestCompactionRejectsIncompleteOrMalformedRequests(t *testing.T) {
 	var calls atomic.Int32
 	h := newHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1) }), "sse")

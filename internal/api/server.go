@@ -840,6 +840,9 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Strings(ids)
 	data := visibleModelEntries(ids, mappings, available, codexMode)
+	if codexMode {
+		data = keepNativeCodexEntries(data)
+	}
 	if len(data) == 0 {
 		w.Header().Set("X-Model-Catalog-Status", "empty")
 	} else {

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -374,16 +375,32 @@ func modelsDevDecimal(value *big.Rat) (string, error) {
 	return strings.TrimRight(strings.TrimRight(text, "0"), "."), nil
 }
 
-func modelsDevContexts(cost modelsDevCost, base *pricing.DecimalRates) ([]modelsDevContext, []string, error) {
-	var contexts []modelsDevContext
-	warnings := []string{}
-	for field := range cost {
+// Some sources publish a modality-specific alias even when it is
+// numerically the same as the aggregate input rate (e.g. GPT-6.3 Astra).
+// This is representable by our token price table. Different or malformed
+// modality rates still require review; never substitute them for input.
+func modelsDevCostWarnings(cost modelsDevCost, rates *pricing.DecimalRates, structural ...string) []string {
+	var warnings []string
+	for field, raw := range cost {
 		switch field {
-		case "input", "output", "cache_read", "cache_write", "tiers", "context_over_200k":
-		default:
+		case "input", "output", "cache_read", "cache_write":
+			continue
+		case "input_audio":
+			if audio, err := modelsDevRates(modelsDevCost{"input": raw}, nil); err == nil &&
+				audio.Input != "" && audio.Input == rates.Input {
+				continue
+			}
+		}
+		if !slices.Contains(structural, field) {
 			warnings = append(warnings, "unsupported models.dev cost field: "+field)
 		}
 	}
+	return warnings
+}
+
+func modelsDevContexts(cost modelsDevCost, base *pricing.DecimalRates) ([]modelsDevContext, []string, error) {
+	var contexts []modelsDevContext
+	warnings := modelsDevCostWarnings(cost, base, "tiers", "context_over_200k")
 	if tiers, present := cost["tiers"]; present {
 		var entries []modelsDevCost
 		if err := json.Unmarshal(tiers, &entries); err != nil {
@@ -401,6 +418,7 @@ func modelsDevContexts(cost modelsDevCost, base *pricing.DecimalRates) ([]models
 			if err != nil {
 				return nil, nil, err
 			}
+			warnings = append(warnings, modelsDevCostWarnings(entry, rates, "tier")...)
 			contexts = append(contexts, modelsDevContext{above: tier.Size, rates: rates})
 		}
 	} else if legacy, present := cost["context_over_200k"]; present && !bytes.Equal(bytes.TrimSpace(legacy), []byte("null")) {
@@ -414,6 +432,7 @@ func modelsDevContexts(cost modelsDevCost, base *pricing.DecimalRates) ([]models
 		if err != nil {
 			return nil, nil, err
 		}
+		warnings = append(warnings, modelsDevCostWarnings(entry, rates)...)
 		contexts = append(contexts, modelsDevContext{above: 200000, rates: rates})
 	}
 	sort.Slice(contexts, func(i, j int) bool { return contexts[i].above < contexts[j].above })

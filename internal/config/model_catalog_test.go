@@ -26,7 +26,7 @@ func TestModelCatalogURLUsesConfiguredPrimaryEndpoint(t *testing.T) {
 }
 
 func TestCodexClientVersionDefaultsAndModes(t *testing.T) {
-	reportTestFailure(t, AutoCodexClientVersion != "auto" || DefaultCodexClientVersion != "0.160.0", func() {
+	reportTestFailure(t, AutoCodexClientVersion != "auto" || DefaultCodexClientVersion != "0.177.1", func() {
 		t.Fatalf("unexpected automatic mode or offline fallback: %q / %q", AutoCodexClientVersion, DefaultCodexClientVersion)
 	})
 	{
@@ -41,7 +41,7 @@ func TestCodexClientVersionDefaultsAndModes(t *testing.T) {
 		{"empty", "", AutoCodexClientVersion, DefaultCodexClientVersion},
 		{"auto", AutoCodexClientVersion, AutoCodexClientVersion, DefaultCodexClientVersion},
 		{"fixed legacy", "0.153.4", "0.153.4", "0.153.4"},
-		{"fixed fallback", "0.160.0", "0.160.0", "0.160.0"},
+		{"explicit older version", "0.160.0", "0.160.0", "0.160.0"},
 		{"fixed custom", "v1.2.3-rc_1+build.4", "v1.2.3-rc_1+build.4", "v1.2.3-rc_1+build.4"},
 		{"case remains fixed", "AUTO", "AUTO", "AUTO"},
 		{"maximum length", strings.Repeat("a", 64), strings.Repeat("a", 64), strings.Repeat("a", 64)},

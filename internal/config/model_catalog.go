@@ -14,7 +14,8 @@ const (
 	// AutoCodexClientVersion asks the caller to resolve the current stable release.
 	AutoCodexClientVersion = "auto"
 	// DefaultCodexClientVersion is the offline fallback for automatic resolution.
-	DefaultCodexClientVersion = "0.160.0"
+	// Keep it at least as new as the current Codex model family requires.
+	DefaultCodexClientVersion = "0.177.1"
 )
 
 // UpstreamModelsURL derives the model-list endpoint beside the configured

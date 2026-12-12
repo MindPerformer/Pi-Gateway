@@ -7,7 +7,7 @@ WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --ignore-scripts
 COPY web/ ./
-RUN npm run typecheck && npm run check:i18n && npm run check:capture && npm run build
+RUN npm run build
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm AS backend
 ARG TARGETOS

@@ -173,7 +173,7 @@ func (s *Server) prepare(ctx context.Context, r *http.Request, rawBody []byte, c
 		return nil, bodyErr
 	}
 	compactDirect := strings.HasSuffix(r.URL.Path, "/responses/compact")
-	compact, compactErr := detectCompaction(clientBody, compactDirect)
+	compact, compactErr := detectCompaction(clientBody, compactDirect, clientTransport == "ws")
 	if compactErr != nil {
 		return nil, compactErr
 	}

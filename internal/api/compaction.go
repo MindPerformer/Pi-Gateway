@@ -49,7 +49,7 @@ func (s *Server) prepareSummaryModel(ctx context.Context, p *prepared, model str
 
 // Detect the operation before user rules run: dropping the trigger must not
 // accidentally turn a compaction request into another model/tool execution.
-func detectCompaction(body map[string]any, direct bool) (bool, *apiError) {
+func detectCompaction(body map[string]any, direct, websocket bool) (bool, *apiError) {
 	compact := direct
 	if input, ok := body["input"].([]any); ok {
 		for i, raw := range input {
@@ -62,8 +62,15 @@ func detectCompaction(body map[string]any, direct bool) (bool, *apiError) {
 			}
 		}
 	}
-	if compact && body["previous_response_id"] != nil && body["previous_response_id"] != "" {
-		return false, compactInputError("Compaction requires complete input without previous_response_id; send the full conversation window")
+	if previous := body["previous_response_id"]; compact && previous != nil && previous != "" {
+		apiErr := compactInputError("Compaction requires complete input without previous_response_id; send the full conversation window")
+		if id, ok := previous.(string); websocket && !direct && ok && strings.TrimSpace(id) != "" && len(id) <= 4096 {
+			// This operation switches to HTTP upstream, where the socket parent
+			// cannot be resolved. Codex reconnects and replays the full request
+			// for this WS error code. Never compact just the supplied delta.
+			apiErr.Code = "previous_response_not_found"
+		}
+		return false, apiErr
 	}
 	return compact, nil
 }

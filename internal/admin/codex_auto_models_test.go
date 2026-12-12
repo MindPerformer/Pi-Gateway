@@ -90,7 +90,7 @@ func TestCodexRuntimeSettingsAffectOnlyCodexCatalog(t *testing.T) {
 // catalog path. Model entries are supplied only by the local Codex manifest.
 func TestCodexAutoVersionAdminRefreshAndPublicModels(t *testing.T) {
 	const latestURL = "https://api.github.com/repos/openai/codex/releases/latest"
-	const version = "0.170.0"
+	const version = "0.177.3"
 	const mainUserAgent = "auto-catalog-primary-pi"
 	const manifest = `{"models":[
 		{"slug":"gpt-6-sol","display_name":"GPT-6 Sol","description":"Local Codex model","supported_reasoning_levels":[{"effort":"high","description":"Deep"}],"default_reasoning_level":"high","supports_parallel_tool_calls":false,"context_window":9007199254740993,"input_modalities":["text","image"],"future_extension":{"enabled":false,"items":[],"nullable":null}},
@@ -426,7 +426,7 @@ func serveCodexAutoVersionAdminRefreshAndPublicModelsRequest2(w http.ResponseWri
 		if !(*state.capturedCheckHeaders)(w, r, map[string]string{"Authorization": "", "ChatGPT-Account-Id": "", "Originator": "", "Version": "", "Cookie": "", "Proxy-Authorization": ""}) {
 			return
 		}
-		fmt.Fprint(w, `{"tag_name":"rust-v0.170.0","name":"0.170.0","draft":false,"prerelease":false}`)
+		fmt.Fprintf(w, `{"tag_name":%q,"name":%q,"draft":false,"prerelease":false}`, "rust-v"+state.capturedVersion, state.capturedVersion)
 	case "/codex/models":
 		(*state.capturedCodexCalls).Add(1)
 		if r.Method != http.MethodGet || r.URL.RawQuery != "client_version="+state.capturedVersion {

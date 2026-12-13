@@ -16,10 +16,7 @@ const recorded = computed(() => {
  return micros == null ? null : micros / 1e6
 })
 const fromCleanDelta = computed(() => props.windowCost?.estimate_method === 'clean_delta')
-const fromCleanPrefix = computed(() => props.windowCost?.estimate_method === 'clean_prefix')
 const estimateAvailable = computed(() => !unknown.value || props.windowCost?.estimate_source === 'history' || fromCleanDelta.value)
-const estimateLabel = computed(() => t(fromCleanPrefix.value ? 'quota.estimateHistoryShort' :
- fromCleanDelta.value ? 'quota.estimateCleanDeltaShort' : 'quota.estimateShort'))
 const estimated = computed(() => !estimateAvailable.value ? null : basis.value === 'base' && props.windowCost?.estimated_base_total_usd !== undefined ? props.windowCost.estimated_base_total_usd : props.windowCost?.estimated_total_usd)
 const remaining = computed(() => !estimateAvailable.value ? null : basis.value === 'base' && props.windowCost?.estimated_base_remaining_usd !== undefined ? props.windowCost.estimated_base_remaining_usd : props.windowCost?.estimated_remaining_usd)
 const usedLabel = computed(() => t(basis.value === 'base' ? 'quota.baseUsedShort' : props.windowCost ? 'quota.cycleUsedShort' : 'quota.usedShort'))
@@ -45,15 +42,13 @@ const hint = computed(() => [
  props.windowCost?.unavailable_reason && reasons[props.windowCost.unavailable_reason] ? t(reasons[props.windowCost.unavailable_reason]!) : '',
  props.windowCost?.estimate_source === 'history' ? t('quota.costHistoryHint') : '',
  props.windowCost?.estimate_source === 'history' && props.windowCost.previous_at ? t('quota.costHistoryAsOf', {time: formatTime(props.windowCost.previous_at)}) : '',
- (fromCleanPrefix.value || fromCleanDelta.value || props.windowCost?.unavailable_reason === 'unpriced') && props.usage?.unpriced_requests
-  ? t('quota.unpricedRequests', {count: props.usage.unpriced_requests}) : '',
 ].filter(Boolean).join('\n'))
 </script>
 
 <template>
  <span class="cost-summary" :class="{ compact }" :title="hint">
   <span class="cost-used">{{ usedLabel }} <strong>{{ shortMoney(recorded) }}</strong></span>
-  <span v-if="windowCost" class="cost-estimate">{{ estimateLabel }} <strong>{{ shortMoney(estimated) }}</strong></span>
+  <span v-if="windowCost" class="cost-estimate">{{ t('quota.estimateShort') }} <strong>{{ shortMoney(estimated) }}</strong></span>
  </span>
 </template>
 

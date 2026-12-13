@@ -12,20 +12,24 @@ import (
 )
 
 func TestAccountsEstimateWithThreeFailedCalls(t *testing.T) {
-	for _, mode := range []string{"short-prefix", "weekly-prefix", "saved-anchor", "weekly-tail", "no-evidence", "successful-unpriced", "late-anchor", "contradiction", "reset", "prepaid", "not-sent"} {
+	for _, mode := range []string{"short-prefix", "weekly-prefix", "saved-anchor", "weekly-tail", "weekly-tail-partial-history", "short-tail", "short-tail-partial-history", "no-evidence", "successful-unpriced", "late-anchor", "contradiction", "reset", "prepaid", "not-sent"} {
 		t.Run(mode, func(t *testing.T) {
 			db := accountsLatencyStore(t, false)
 			f := &accountsLatencyFixture{store: db, asOf: time.Now().Add(-time.Second).UnixMilli()}
 			start := f.asOf - 120_000
 			seconds := int64(604800)
-			if mode == "short-prefix" {
+			if mode == "short-prefix" || mode == "short-tail" || mode == "short-tail-partial-history" {
 				seconds = 18000
 			}
 			w := quota.Window{LimitID: "codex", Role: quota.RoleSecondary, UsedPercent: 11, ResetAt: start + seconds*1000, WindowSeconds: seconds}
 			f.windows = []quota.Window{w}
 			a := seedAccountsLatencyAccount(t, f, 0)
 			ctx := t.Context()
-			seedAccountCost(t, db, accountCostSeed{accountID: a.ID, start: start - 1, completed: start, cost: ptr(10), outcome: "succeeded", sent: "sent"})
+			if mode != "weekly-tail-partial-history" && mode != "short-tail-partial-history" {
+				seedAccountCost(t, db, accountCostSeed{accountID: a.ID, start: start - 1, completed: start, cost: ptr(10), outcome: "succeeded", sent: "sent"})
+			}
+			tailOnly := mode == "weekly-tail" || mode == "weekly-tail-partial-history" ||
+				mode == "short-tail" || mode == "short-tail-partial-history"
 			readAt := start + 20_000
 			early := w
 			early.UsedPercent = 6
@@ -41,7 +45,7 @@ func TestAccountsEstimateWithThreeFailedCalls(t *testing.T) {
 			if mode == "not-sent" {
 				sent, wantFailures, wantMethod = "not_sent", 0, "current"
 			}
-			if mode != "weekly-tail" {
+			if !tailOnly {
 				seedAccountCost(t, db, accountCostSeed{accountID: a.ID, start: start + 50, completed: knownBefore, cost: ptr(6_000_000), outcome: "succeeded", sent: "sent"})
 				tailMicros := int64(3_000_000)
 				if mode == "contradiction" {
@@ -55,7 +59,7 @@ func TestAccountsEstimateWithThreeFailedCalls(t *testing.T) {
 					status = 502
 				}
 				at := start + 30_000 + i
-				if mode == "weekly-tail" {
+				if tailOnly {
 					at = start + 100 + i
 				}
 				r := store.UsageRecord{AccountID: a.ID, Model: "gpt-6-sol", StartedAt: at, UpstreamSendState: sent, RequestKind: "generation"}
@@ -74,17 +78,25 @@ func TestAccountsEstimateWithThreeFailedCalls(t *testing.T) {
 					StartAt: start, ResetAt: w.ResetAt, AsOf: readAt, UsedPercent: 6, TotalUSD: 100, BaseTotalUSD: 100}); err != nil {
 					t.Fatal(err)
 				}
-			case "weekly-tail":
+			case "weekly-tail", "weekly-tail-partial-history", "short-tail", "short-tail-partial-history":
 				// Independent clean samples after the failed requests. Their fixed
-				// amount and quota progress imply $100, not $11/unknown consumption.
-				wantMethod, wantMicros = "clean_delta", 11_000_000
+				// amount and quota progress imply $100, not an estimate that treats failures as free.
+				wantMethod, wantMicros = "clean_delta", 10_500_000
+				if mode == "weekly-tail-partial-history" || mode == "short-tail-partial-history" {
+					// The log begins inside the cycle and includes a reading before
+					// the failures. The generic delta would consume an unknown span.
+					seedAccountCost(t, db, accountCostSeed{accountID: a.ID, start: start + 10, completed: start + 20, cost: ptr(0), outcome: "succeeded", sent: "sent"})
+					preFailure := w
+					preFailure.UsedPercent = 0
+					seedQuotaReading(t, db, a.ID, start+50, preFailure)
+				}
 				for i := range int64(5) {
 					p := w
-					p.UsedPercent = 2.75 * float64(i)
+					p.UsedPercent = 0.5 + 2.625*float64(i)
 					at := start + 20_000 + i*20_000
 					seedQuotaReading(t, db, a.ID, at, p)
 					if i < 4 {
-						seedAccountCost(t, db, accountCostSeed{accountID: a.ID, start: at + 1000, completed: at + 1100, cost: ptr(2_750_000), outcome: "succeeded", sent: "sent"})
+						seedAccountCost(t, db, accountCostSeed{accountID: a.ID, start: at + 1000, completed: at + 1100, cost: ptr(2_625_000), outcome: "succeeded", sent: "sent"})
 					}
 				}
 			case "no-evidence":

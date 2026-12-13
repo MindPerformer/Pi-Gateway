@@ -101,9 +101,6 @@ func (s *Server) buildQuotaWindowCostForReport(ctx context.Context, accountID in
 			cost.UnavailableReason = "unpriced"
 			if !unpricedSuccess && firstUnpriced > 0 {
 				s.tryQuotaBeforeFailedUsage(ctx, accountID, window, asOf, firstUnpriced, &cost)
-				if cost.UnavailableReason == "unpriced" && lastUnpricedSettlement < asOf {
-					s.tryQuotaSpendSince(ctx, accountID, window, report, asOf, now, lastUnpricedSettlement, &cost)
-				}
 			}
 		case usage.Usage.CostMicros <= 0:
 			cost.UnavailableReason = "no_usage"
@@ -127,7 +124,17 @@ func (s *Server) buildQuotaWindowCostForReport(ctx context.Context, accountID in
 			s.tryPreviousWeeklySpend(ctx, accountID, window, report, asOf, &cost)
 		}
 	}
+	// A strictly observed tail can be calibrated without full-cycle coverage.
+	// Prefer it to the generic fit and never save a fit around unpriced calls
+	// as new rollover evidence.
+	if (cost.UnavailableReason == "unpriced" || cost.UnavailableReason == "incomplete_history") &&
+		!unpricedSuccess && firstUnpriced > 0 && lastUnpricedSettlement < asOf {
+		s.tryQuotaSpendSince(ctx, accountID, window, report, asOf, now, lastUnpricedSettlement, &cost)
+	}
 	if cost.UnavailableReason == "incomplete_history" || cost.UnavailableReason == "credits" {
+		if firstUnpriced > 0 {
+			expectedRefresh = nil
+		}
 		s.recoverQuotaEstimate(ctx, accountID, window, report, asOf, now, &cost, expectedRefresh...)
 	}
 	return cost

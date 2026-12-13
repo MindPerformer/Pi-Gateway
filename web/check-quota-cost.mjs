@@ -76,6 +76,22 @@ async function checkLocale(locale) {
     assert.ok(!partialHTML.includes(t('quota.unpricedRequests', {count: 2})))
     assert.ok(!partialHTML.includes((locale === 'zh-CN' ? '部分估算' : 'Partial estimate')))
     assert.ok(partialHTML.includes('cost-used') && partialHTML.includes('cost-estimate'))
+    for (const [estimate_method, estimate_source, label] of [
+        ['clean_prefix', 'history', 'quota.estimateHistoryShort'],
+        ['clean_delta', 'current', 'quota.estimateCleanDeltaShort']
+    ]) {
+        const recovered = await render({usage: partial, windowCost: {
+            ...windowCost, usage: partial, estimate_method, estimate_source, previous_at: 100
+        }})
+        assert.ok(textContent(recovered).includes(t(label)))
+        assert.ok(textContent(recovered).includes(money.money(40)))
+        assert.ok(recovered.includes(t('quota.unpricedRequests', {count: 2})))
+    }
+    const unavailableWithFailures = await render({usage: partial, windowCost: {
+        ...windowCost, usage: partial, unavailable_reason: 'unpriced', estimated_total_usd: null
+    }})
+    assert.ok(unavailableWithFailures.includes(t('quota.unpricedRequests', {count: 2})))
+    assert.ok(!textContent(unavailableWithFailures).includes(money.money(40)))
     const missing = {...usage, cost_micros: 0, priced_requests: 0, unpriced_requests: 2}
     const zero = await render({
         usage: missing,

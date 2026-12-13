@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"slices"
+	"sort"
 	"time"
 
 	"pi-gateway/internal/quota"
@@ -27,6 +28,10 @@ type quotaSpendEstimate struct {
 // can still explain the cost of a quota point. Match Magpie's window_spend
 // gates rather than dividing a partial log by the entire used share.
 func (s *Server) tryQuotaSpend(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf, now int64, cost *quotaWindowCost, expectedRefresh ...string) {
+	s.tryQuotaSpendSince(ctx, accountID, window, report, asOf, now, 0, cost, expectedRefresh...)
+}
+
+func (s *Server) tryQuotaSpendSince(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf, now, after int64, cost *quotaWindowCost, expectedRefresh ...string) {
 	if window.LimitID != "codex" || window.WindowSeconds > 0 && window.WindowSeconds <= 18000 ||
 		asOf <= 0 || asOf > now || window.ResetAt > 0 && (window.ResetAt <= asOf || window.ResetAt <= now) ||
 		math.IsNaN(window.UsedPercent) || math.IsInf(window.UsedPercent, 0) || window.UsedPercent < 0 || window.UsedPercent > 100 ||
@@ -52,6 +57,17 @@ func (s *Server) tryQuotaSpend(ctx context.Context, accountID int64, window quot
 			break
 		}
 	}
+	if after > 0 {
+		// Start at a reading strictly after every unknown request has settled.
+		// Drop any readings before a decline, even if smaller than reset jitter.
+		for i := len(points) - 1; i >= 0; i-- {
+			if points[i].At <= after || window.ResetAt > 0 && points[i].ResetAt != window.ResetAt ||
+				i+1 < len(points) && points[i].UsedPercent > points[i+1].UsedPercent {
+				points = points[i+1:]
+				break
+			}
+		}
+	}
 	if quotaSpendReadingsWhy(points) != "" {
 		return
 	}
@@ -75,19 +91,32 @@ func (s *Server) tryQuotaSpend(ctx context.Context, accountID int64, window quot
 		cost.UnavailableReason = "credits"
 		points, calls = quotaSpendBefore(points, calls, firstMixed)
 	}
+	if after > 0 {
+		// A call spanning a quota reading cannot safely explain that interval.
+		// Reject this recovery, not the newer request's real usage record.
+		for _, call := range calls {
+			at := sort.Search(len(points), func(i int) bool { return points[i].At >= call.at })
+			if at > 0 && at < len(points) && call.completed > points[at].At {
+				return
+			}
+		}
+	}
 	estimate, _ := reckonQuotaSpend(points, calls, usage.FirstOwnAt)
-	if estimate == nil {
+	if estimate == nil || after > 0 && !quotaEstimateCoversKnownUsage(cost, window.UsedPercent, estimate.total) {
 		return
 	}
 	setQuotaEstimate(cost, window.UsedPercent, estimate.total, estimate.base)
 	cost.EstimateSource, cost.EstimateMethod, cost.UnavailableReason = "current", "delta", ""
+	if after > 0 {
+		cost.EstimateMethod, cost.PreviousAt = "clean_delta", estimate.since
+	}
 	if cost.Usage == nil {
 		cost.Usage = &usage.Usage
 		cost.StartAt = estimate.since
 	}
 	// Preserve a fully validated weekly fit through the next reset, but
 	// never turn a clipped (potentially paid) or unknown-window fit into a hold.
-	if !mixed && window.WindowSeconds == 604800 && window.UsedPercent >= quotaEstimateFloor && window.UsedPercent < 100 &&
+	if after == 0 && !mixed && window.WindowSeconds == 604800 && window.UsedPercent >= quotaEstimateFloor && window.UsedPercent < 100 &&
 		cost.StartAt == window.ResetAt-window.WindowSeconds*1000 && cost.StartAt > 0 &&
 		len(expectedRefresh) > 0 && expectedRefresh[0] != "" {
 		previous, err := s.quotaEstimate(ctx, accountID, window.LimitID, window.Role)

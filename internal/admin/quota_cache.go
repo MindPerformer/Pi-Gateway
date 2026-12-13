@@ -190,6 +190,7 @@ func cloneQuotaView(v quotaView) quotaView {
 	for i := range v.WindowCosts {
 		c := &v.WindowCosts[i]
 		c.Usage = cloneQuotaValue(c.Usage)
+		c.EstimateMinimum = cloneQuotaValue(c.EstimateMinimum)
 		c.EstimatedTotalUSD, c.EstimatedRemainingUSD = cloneQuotaValue(c.EstimatedTotalUSD), cloneQuotaValue(c.EstimatedRemainingUSD)
 		c.EstimatedBaseTotalUSD, c.EstimatedBaseRemainingUSD = cloneQuotaValue(c.EstimatedBaseTotalUSD), cloneQuotaValue(c.EstimatedBaseRemainingUSD)
 	}

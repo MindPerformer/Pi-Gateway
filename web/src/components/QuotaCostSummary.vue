@@ -19,6 +19,11 @@ const fromCleanDelta = computed(() => props.windowCost?.estimate_method === 'cle
 const estimateAvailable = computed(() => !unknown.value || props.windowCost?.estimate_source === 'history' || fromCleanDelta.value)
 const estimated = computed(() => !estimateAvailable.value ? null : basis.value === 'base' && props.windowCost?.estimated_base_total_usd !== undefined ? props.windowCost.estimated_base_total_usd : props.windowCost?.estimated_total_usd)
 const remaining = computed(() => !estimateAvailable.value ? null : basis.value === 'base' && props.windowCost?.estimated_base_remaining_usd !== undefined ? props.windowCost.estimated_base_remaining_usd : props.windowCost?.estimated_remaining_usd)
+const minimum = computed(() => props.windowCost?.estimate_minimum)
+const minimumTotal = computed(() => basis.value === 'base' ? minimum.value?.base_total_usd : minimum.value?.total_usd)
+const minimumRemaining = computed(() => basis.value === 'base' ? minimum.value?.base_remaining_usd : minimum.value?.remaining_usd)
+const displayTotal = computed(() => estimated.value ?? minimumTotal.value)
+const displayRemaining = computed(() => remaining.value ?? minimumRemaining.value)
 const usedLabel = computed(() => t(basis.value === 'base' ? 'quota.baseUsedShort' : props.windowCost ? 'quota.cycleUsedShort' : 'quota.usedShort'))
 const recordedLabel = computed(() => t(basis.value === 'base' ? (props.windowCost ? 'quota.baseWindowCost' : 'quota.baseRecordedCost') : (props.windowCost ? 'quota.windowCost' : 'quota.recordedCost')))
 function shortMoney(value: number | null | undefined) {
@@ -34,12 +39,12 @@ const reasons: Record<string, string> = {
 const hint = computed(() => [
  props.cycleLabel,
  `${recordedLabel.value}: ${money(recorded.value)}`,
- props.windowCost ? `${t('quota.estimatedTotal')}: ${money(estimated.value)}` : '',
- props.windowCost ? `${t('quota.estimatedRemaining')}: ${money(remaining.value)}` : '',
+ props.windowCost ? `${t('quota.estimatedTotal')}: ${money(displayTotal.value)}` : '',
+ props.windowCost ? `${t('quota.estimatedRemaining')}: ${money(displayRemaining.value)}` : '',
  t(basis.value === 'base' ? 'quota.baseCostHint' : props.windowCost ? 'quota.windowCostHint' : 'quota.costHint'),
- props.windowCost ? t('quota.costEstimateHint') : '',
+ props.windowCost ? t(minimum.value ? 'quota.costConservativeEstimateHint' : 'quota.costEstimateHint') : '',
  props.windowCost?.as_of ? t('quota.costAsOf', { time: formatTime(props.windowCost.as_of) }) : '',
- props.windowCost?.unavailable_reason && reasons[props.windowCost.unavailable_reason] ? t(reasons[props.windowCost.unavailable_reason]!) : '',
+ !minimum.value && props.windowCost?.unavailable_reason && reasons[props.windowCost.unavailable_reason] ? t(reasons[props.windowCost.unavailable_reason]!) : '',
  props.windowCost?.estimate_source === 'history' ? t('quota.costHistoryHint') : '',
  props.windowCost?.estimate_source === 'history' && props.windowCost.previous_at ? t('quota.costHistoryAsOf', {time: formatTime(props.windowCost.previous_at)}) : '',
 ].filter(Boolean).join('\n'))
@@ -48,7 +53,7 @@ const hint = computed(() => [
 <template>
  <span class="cost-summary" :class="{ compact }" :title="hint">
   <span class="cost-used">{{ usedLabel }} <strong>{{ shortMoney(recorded) }}</strong></span>
-  <span v-if="windowCost" class="cost-estimate">{{ t('quota.estimateShort') }} <strong>{{ shortMoney(estimated) }}</strong></span>
+  <span v-if="windowCost" class="cost-estimate">{{ t('quota.estimateShort') }} <strong>{{ shortMoney(displayTotal) }}</strong></span>
  </span>
 </template>
 

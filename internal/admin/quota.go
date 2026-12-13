@@ -34,22 +34,31 @@ type quotaView struct {
 }
 
 type quotaWindowCost struct {
-	LimitID                   string           `json:"limit_id"`
-	Role                      string           `json:"role"`
-	StartAt                   int64            `json:"start_at"`
-	AsOf                      int64            `json:"as_of"`
-	Usage                     *store.UsageCost `json:"usage"`
-	EstimatedTotalUSD         *float64         `json:"estimated_total_usd"`
-	EstimatedRemainingUSD     *float64         `json:"estimated_remaining_usd"`
-	EstimatedBaseTotalUSD     *float64         `json:"estimated_base_total_usd,omitempty"`
-	EstimatedBaseRemainingUSD *float64         `json:"estimated_base_remaining_usd,omitempty"`
-	EstimateSource            string           `json:"estimate_source,omitempty"`
-	EstimateMethod            string           `json:"estimate_method,omitempty"`
-	PreviousAt                int64            `json:"previous_at,omitempty"`
-	UnavailableReason         string           `json:"unavailable_reason,omitempty"`
+	LimitID                   string                `json:"limit_id"`
+	Role                      string                `json:"role"`
+	StartAt                   int64                 `json:"start_at"`
+	AsOf                      int64                 `json:"as_of"`
+	Usage                     *store.UsageCost      `json:"usage"`
+	EstimatedTotalUSD         *float64              `json:"estimated_total_usd"`
+	EstimatedRemainingUSD     *float64              `json:"estimated_remaining_usd"`
+	EstimatedBaseTotalUSD     *float64              `json:"estimated_base_total_usd,omitempty"`
+	EstimatedBaseRemainingUSD *float64              `json:"estimated_base_remaining_usd,omitempty"`
+	EstimateMinimum           *quotaEstimateMinimum `json:"estimate_minimum,omitempty"`
+	EstimateSource            string                `json:"estimate_source,omitempty"`
+	EstimateMethod            string                `json:"estimate_method,omitempty"`
+	PreviousAt                int64                 `json:"previous_at,omitempty"`
+	UnavailableReason         string                `json:"unavailable_reason,omitempty"`
 	// Kept for older clients. Incomplete records never produce a projection.
 	Partial bool `json:"partial"`
 	Unknown bool `json:"unknown"`
+}
+
+// A lower bound on the API-equivalent value, not a calibrated point estimate.
+type quotaEstimateMinimum struct {
+	TotalUSD         float64 `json:"total_usd"`
+	RemainingUSD     float64 `json:"remaining_usd"`
+	BaseTotalUSD     float64 `json:"base_total_usd"`
+	BaseRemainingUSD float64 `json:"base_remaining_usd"`
 }
 
 func (s *Server) buildQuotaView(ctx context.Context, account *store.Account) quotaView {

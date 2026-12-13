@@ -613,6 +613,12 @@ export interface QuotaWindowCost {
     estimated_remaining_usd: number | null
     estimated_base_total_usd?: number | null
     estimated_base_remaining_usd?: number | null
+    estimate_minimum?: {
+        total_usd: number
+        remaining_usd: number
+        base_total_usd: number
+        base_remaining_usd: number
+    }
     estimate_source?: 'current' | 'history'
     estimate_method?: 'delta' | 'clean_prefix' | 'clean_delta'
     previous_at?: number

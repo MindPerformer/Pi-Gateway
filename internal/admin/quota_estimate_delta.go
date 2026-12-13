@@ -32,7 +32,9 @@ func (s *Server) tryQuotaSpend(ctx context.Context, accountID int64, window quot
 }
 
 func (s *Server) tryQuotaSpendSince(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf, now, after int64, cost *quotaWindowCost, expectedRefresh ...string) {
-	if window.LimitID != "codex" || window.WindowSeconds > 0 && window.WindowSeconds <= 18000 ||
+	// Short windows can use a strictly clean post-failure interval; leave
+	// the original broader delta path restricted to long windows.
+	if window.LimitID != "codex" || after == 0 && window.WindowSeconds > 0 && window.WindowSeconds <= 18000 ||
 		asOf <= 0 || asOf > now || window.ResetAt > 0 && (window.ResetAt <= asOf || window.ResetAt <= now) ||
 		math.IsNaN(window.UsedPercent) || math.IsInf(window.UsedPercent, 0) || window.UsedPercent < 0 || window.UsedPercent > 100 ||
 		report != nil && report.Error != "" {
@@ -263,6 +265,10 @@ func quotaSpendBreaks(points []store.QuotaReading, calls []quotaSpendCall) []int
 }
 
 func fitQuotaSpend(points []store.QuotaReading, calls []quotaSpendCall) (*quotaSpendEstimate, string) {
+	return fitQuotaSpendMasked(points, calls, nil)
+}
+
+func fitQuotaSpendMasked(points []store.QuotaReading, calls []quotaSpendCall, excluded []bool) (*quotaSpendEstimate, string) {
 	if why := quotaSpendReadingsWhy(points); why != "" {
 		return nil, why
 	}
@@ -273,6 +279,15 @@ func fitQuotaSpend(points []store.QuotaReading, calls []quotaSpendCall) (*quotaS
 		from, to := points[i-1].At, points[i].At
 		for k < len(calls) && calls[k].at <= from {
 			k++
+		}
+		if excluded != nil && excluded[i] {
+			// Neither known spend nor quota movement from a contaminated span
+			// is evidence. Don't carry its buffered amount across the gap.
+			carry, carryBase = 0, 0
+			for k < len(calls) && calls[k].at <= to {
+				k++
+			}
+			continue
 		}
 		cost, base := carry, carryBase
 		for ; k < len(calls) && calls[k].at <= to; k++ {

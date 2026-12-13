@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -55,9 +56,18 @@ func (s *Server) buildQuotaWindowCostForReport(ctx context.Context, accountID in
 		return cost
 	}
 	var calls []quotaConsumedCall
+	var firstUnpriced, lastUnpricedSettlement int64
+	var unpricedSuccess bool
 	usage, err := s.quotaUsage(ctx, accountID, store.UsageRange{Start: cost.StartAt, End: asOf}, asOf,
 		func(call store.QuotaUsageCall) {
 			calls = append(calls, quotaConsumedCall{at: call.At, answered: call.StatusCode < 400})
+			if !call.Priced {
+				if firstUnpriced == 0 || call.At < firstUnpriced {
+					firstUnpriced = call.At
+				}
+				lastUnpricedSettlement = max(lastUnpricedSettlement, call.At, call.CompletedAt)
+				unpricedSuccess = unpricedSuccess || call.Succeeded
+			}
 		})
 	if err != nil {
 		cost.UnavailableReason = "query_failed"
@@ -87,8 +97,16 @@ func (s *Server) buildQuotaWindowCostForReport(ctx context.Context, accountID in
 			cost.UnavailableReason = "incomplete_history"
 		case usage.Usage.PricedRequests+usage.Usage.UnpricedRequests == 0:
 			cost.UnavailableReason = "no_usage"
-		case usage.Usage.UnpricedRequests > 0 || usage.Usage.CostMicros <= 0:
+		case usage.Usage.UnpricedRequests > 0:
 			cost.UnavailableReason = "unpriced"
+			if !unpricedSuccess && firstUnpriced > 0 {
+				s.tryQuotaBeforeFailedUsage(ctx, accountID, window, asOf, firstUnpriced, &cost)
+				if cost.UnavailableReason == "unpriced" && lastUnpricedSettlement < asOf {
+					s.tryQuotaSpendSince(ctx, accountID, window, report, asOf, now, lastUnpricedSettlement, &cost)
+				}
+			}
+		case usage.Usage.CostMicros <= 0:
+			cost.UnavailableReason = "no_usage"
 		default:
 			total := float64(usage.Usage.CostMicros) / 1e6 * 100 / window.UsedPercent
 			base := float64(usage.BaseCostMicros) / 1e6 * 100 / window.UsedPercent
@@ -113,6 +131,74 @@ func (s *Server) buildQuotaWindowCostForReport(ctx context.Context, accountID in
 		s.recoverQuotaEstimate(ctx, accountID, window, report, asOf, now, &cost, expectedRefresh...)
 	}
 	return cost
+}
+
+// Revalue a genuinely observed, fully priced prefix before the failed calls.
+// Its historical estimate is independent of their unknown consumption.
+func (s *Server) tryQuotaBeforeFailedUsage(ctx context.Context, accountID int64, window quota.Window, asOf, firstUnpriced int64, cost *quotaWindowCost) {
+	points, err := s.quotaReadings(ctx, accountID, window.LimitID, window.Role, cost.StartAt, asOf)
+	if err != nil {
+		cost.UnavailableReason = "query_failed"
+		return
+	}
+	previous, err := s.quotaEstimate(ctx, accountID, window.LimitID, window.Role)
+	if err != nil {
+		cost.UnavailableReason = "query_failed"
+		return
+	}
+	if quotaEstimateMatchesCycle(previous, window, cost.StartAt, asOf) {
+		var duplicate bool
+		for _, point := range points {
+			duplicate = duplicate || point.At == previous.AsOf
+		}
+		if !duplicate {
+			points = append(points, store.QuotaReading{At: previous.AsOf, ResetAt: previous.ResetAt,
+				WindowSeconds: window.WindowSeconds, UsedPercent: previous.UsedPercent})
+			sort.Slice(points, func(i, j int) bool { return points[i].At < points[j].At })
+		}
+	}
+	current := store.QuotaReading{At: asOf, ResetAt: window.ResetAt, WindowSeconds: window.WindowSeconds, UsedPercent: window.UsedPercent}
+	points = quotaCycleReadings(points, current)
+	var anchor store.QuotaReading
+	last := current
+	for i := len(points) - 1; i >= 0; i-- {
+		point := points[i]
+		if point.ResetAt != window.ResetAt || point.WindowSeconds != window.WindowSeconds ||
+			point.HasBalance || math.IsNaN(point.UsedPercent) || point.UsedPercent < 0 || point.UsedPercent > last.UsedPercent {
+			break
+		}
+		if point.At < firstUnpriced && point.UsedPercent >= quotaEstimateFloor && point.UsedPercent < 100 {
+			anchor = point
+			break
+		}
+		last = point
+	}
+	if anchor.At == 0 {
+		return
+	}
+	late := false
+	usage, err := s.quotaUsage(ctx, accountID, store.UsageRange{Start: cost.StartAt, End: anchor.At}, asOf,
+		func(call store.QuotaUsageCall) { late = late || call.CompletedAt > anchor.At })
+	if err != nil {
+		cost.UnavailableReason = "query_failed"
+		return
+	}
+	if late || usage.FirstOwnAt == 0 || usage.FirstOwnAt > cost.StartAt ||
+		usage.Usage.UnpricedRequests > 0 || usage.Usage.CostMicros <= 0 {
+		return
+	}
+	total := float64(usage.Usage.CostMicros) / 1e6 * 100 / anchor.UsedPercent
+	if !quotaEstimateCoversKnownUsage(cost, window.UsedPercent, total) {
+		return
+	}
+	setQuotaEstimate(cost, window.UsedPercent, total, float64(usage.BaseCostMicros)/1e6*100/anchor.UsedPercent)
+	cost.EstimateSource, cost.EstimateMethod, cost.PreviousAt, cost.UnavailableReason = "history", "clean_prefix", anchor.At, ""
+}
+
+// A recovered rate must still explain at least the current known spend.
+// Allow one percentage point for the provider's rounded quota reading.
+func quotaEstimateCoversKnownUsage(cost *quotaWindowCost, used, total float64) bool {
+	return cost.Usage == nil || float64(cost.Usage.CostMicros)/1e6 <= total*min(100, used+1)/100
 }
 
 func (s *Server) recoverQuotaEstimate(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf, now int64, cost *quotaWindowCost, expectedRefresh ...string) {

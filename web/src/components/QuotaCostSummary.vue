@@ -15,7 +15,8 @@ const recorded = computed(() => {
  const micros = basis.value === 'base' ? props.usage.base_cost_micros : props.usage.cost_micros
  return micros == null ? null : micros / 1e6
 })
-const estimateAvailable = computed(() => !unknown.value || props.windowCost?.estimate_source === 'history')
+const fromCleanDelta = computed(() => props.windowCost?.estimate_method === 'clean_delta')
+const estimateAvailable = computed(() => !unknown.value || props.windowCost?.estimate_source === 'history' || fromCleanDelta.value)
 const estimated = computed(() => !estimateAvailable.value ? null : basis.value === 'base' && props.windowCost?.estimated_base_total_usd !== undefined ? props.windowCost.estimated_base_total_usd : props.windowCost?.estimated_total_usd)
 const remaining = computed(() => !estimateAvailable.value ? null : basis.value === 'base' && props.windowCost?.estimated_base_remaining_usd !== undefined ? props.windowCost.estimated_base_remaining_usd : props.windowCost?.estimated_remaining_usd)
 const usedLabel = computed(() => t(basis.value === 'base' ? 'quota.baseUsedShort' : props.windowCost ? 'quota.cycleUsedShort' : 'quota.usedShort'))

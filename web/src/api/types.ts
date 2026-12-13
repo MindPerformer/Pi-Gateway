@@ -614,6 +614,7 @@ export interface QuotaWindowCost {
     estimated_base_total_usd?: number | null
     estimated_base_remaining_usd?: number | null
     estimate_source?: 'current' | 'history'
+    estimate_method?: 'delta' | 'clean_prefix' | 'clean_delta'
     previous_at?: number
     partial?: boolean
     unknown?: boolean

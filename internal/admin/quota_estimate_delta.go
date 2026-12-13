@@ -265,6 +265,10 @@ func quotaSpendBreaks(points []store.QuotaReading, calls []quotaSpendCall) []int
 }
 
 func fitQuotaSpend(points []store.QuotaReading, calls []quotaSpendCall) (*quotaSpendEstimate, string) {
+	return fitQuotaSpendMasked(points, calls, nil)
+}
+
+func fitQuotaSpendMasked(points []store.QuotaReading, calls []quotaSpendCall, excluded []bool) (*quotaSpendEstimate, string) {
 	if why := quotaSpendReadingsWhy(points); why != "" {
 		return nil, why
 	}
@@ -275,6 +279,15 @@ func fitQuotaSpend(points []store.QuotaReading, calls []quotaSpendCall) (*quotaS
 		from, to := points[i-1].At, points[i].At
 		for k < len(calls) && calls[k].at <= from {
 			k++
+		}
+		if excluded != nil && excluded[i] {
+			// Neither known spend nor quota movement from a contaminated span
+			// is evidence. Don't carry its buffered amount across the gap.
+			carry, carryBase = 0, 0
+			for k < len(calls) && calls[k].at <= to {
+				k++
+			}
+			continue
 		}
 		cost, base := carry, carryBase
 		for ; k < len(calls) && calls[k].at <= to; k++ {

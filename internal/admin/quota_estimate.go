@@ -130,6 +130,9 @@ func (s *Server) buildQuotaWindowCostForReport(ctx context.Context, accountID in
 	if (cost.UnavailableReason == "unpriced" || cost.UnavailableReason == "incomplete_history") &&
 		!unpricedSuccess && firstUnpriced > 0 && lastUnpricedSettlement < asOf {
 		s.tryQuotaSpendSince(ctx, accountID, window, report, asOf, now, lastUnpricedSettlement, &cost)
+		if cost.UnavailableReason == "unpriced" || cost.UnavailableReason == "incomplete_history" {
+			s.tryQuotaSpendAcrossFailures(ctx, accountID, window, report, asOf, &cost)
+		}
 	}
 	if cost.UnavailableReason == "incomplete_history" || cost.UnavailableReason == "credits" {
 		if firstUnpriced > 0 {

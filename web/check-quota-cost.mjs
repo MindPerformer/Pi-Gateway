@@ -88,6 +88,18 @@ async function checkLocale(locale) {
         assert.equal(amount?.[2], money.money(40))
         assert.ok(!recovered.includes(t('quota.unpricedRequests', {count: 2})))
     }
+    const minCost = {...windowCost, usage: partial, unavailable_reason: 'unpriced', estimated_total_usd: null, estimated_remaining_usd: null,
+        estimate_minimum: {total_usd: 135.129, remaining_usd: 119.029, base_total_usd: 100.019, base_remaining_usd: 88.009}}
+    const minHtml = await render({usage: partial, windowCost: minCost})
+    assert.ok(textContent(minHtml).includes('≥' + money.money(135.12)), minHtml)
+    assert.ok(minHtml.includes('≥' + money.money(119.02)))
+    assert.ok(minHtml.includes(t('quota.costMinimumHint')))
+    assert.ok(!minHtml.includes(t('quota.costUnpriced')))
+    assert.ok(!minHtml.includes(t('quota.unpricedRequests', {count: 2})))
+    setBasis('base')
+    const minBase = await render({usage: partial, windowCost: minCost})
+    assert.ok(textContent(minBase).includes('≥' + money.money(100.01)), minBase)
+    setBasis('api')
     const unavailableWithFailures = await render({usage: partial, windowCost: {
         ...windowCost, usage: partial, unavailable_reason: 'unpriced', estimated_total_usd: null
     }})

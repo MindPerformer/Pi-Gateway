@@ -12,7 +12,7 @@ import (
 )
 
 func TestAccountsWeeklyEstimateAcrossCancelledUsage(t *testing.T) {
-	for _, mode := range []string{"clean-on-both-sides", "guarded-movement-insufficient", "multiple-unpriced-spans", "late-same-interval-sent", "no-zero-charge-assumption"} {
+	for _, mode := range []string{"clean-on-both-sides", "guarded-movement-insufficient", "multiple-unpriced-spans", "late-same-interval-sent", "no-zero-charge-assumption", "known-spend-exceeds-fit", "paid-balance-no-minimum"} {
 		t.Run(mode, func(t *testing.T) {
 			db := accountsLatencyStore(t, false)
 			f := &accountsLatencyFixture{store: db, asOf: time.Now().Add(-time.Second).UnixMilli()}
@@ -22,7 +22,7 @@ func TestAccountsWeeklyEstimateAcrossCancelledUsage(t *testing.T) {
 			f.windows = []quota.Window{w}
 			a := seedAccountsLatencyAccount(t, f, 0)
 			seedAccountCost(t, db, accountCostSeed{accountID: a.ID, start: start - 1, completed: start, cost: ptr(10), outcome: "succeeded", sent: "sent"})
-			pcts := []float64{0, 1, 2, 3, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+			pcts := []float64{0, 1, 2, 3, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 11}
 			v, ctx := w, t.Context()
 			const step int64 = 360_000
 			want := true
@@ -34,8 +34,12 @@ func TestAccountsWeeklyEstimateAcrossCancelledUsage(t *testing.T) {
 				// Keep flat samples far enough apart to survive the production
 				// deduplication rule, without exposing a real account timeline.
 				seedQuotaReading(t, db, a.ID, at, v)
-				if i > 0 && pct > pcts[i-1] {
+				trailingSpend := i == len(pcts)-1 && (mode == "known-spend-exceeds-fit" || mode == "paid-balance-no-minimum")
+				if i > 0 && (pct > pcts[i-1] || trailingSpend) {
 					amount := int64(10_000_000)
+					if trailingSpend {
+						amount = 25_000_000
+					}
 					if i == 6 && mode == "no-zero-charge-assumption" {
 						amount += 5_000_000
 					}
@@ -66,6 +70,15 @@ func TestAccountsWeeklyEstimateAcrossCancelledUsage(t *testing.T) {
 				}
 			}
 			s := New(Options{Store: db, Accounts: accounts.New(db, nil, nil, accounts.Options{})})
+			if mode == "paid-balance-no-minimum" {
+				balance := "1"
+				report := &quota.Report{Credits: &quota.Credits{HasCredits: true, Balance: &balance}, Windows: f.windows}
+				result := s.buildQuotaWindowCostForReport(ctx, a.ID, w, report, f.asOf, f.asOf)
+				if result.EstimatedTotalUSD != nil || result.EstimateMinimum != nil || result.UnavailableReason != "credits" {
+					t.Fatalf("paid usage leaked into estimate: %+v", result)
+				}
+				return
+			}
 			res := accountsLatencyRequest(ctx, s).response
 			var body struct{ Accounts []accountView }
 			if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil || res.Code != 200 || len(body.Accounts) != 1 || len(body.Accounts[0].Quota.WindowCosts) != 1 {
@@ -75,14 +88,21 @@ func TestAccountsWeeklyEstimateAcrossCancelledUsage(t *testing.T) {
 			if got.Usage == nil || got.Usage.UnpricedRequests != wantUnknown || got.Usage.CostMicros != known {
 				t.Fatalf("ledger changed: %+v", got.Usage)
 			}
-			if !want {
+			if mode == "known-spend-exceeds-fit" {
+				wantMinimum := float64(known) / 1e6 / 0.12
+				if got.EstimatedTotalUSD != nil || got.EstimatedRemainingUSD != nil || got.EstimateMinimum == nil || got.UnavailableReason != "unpriced" ||
+					math.Abs(got.EstimateMinimum.TotalUSD-wantMinimum) > 1e-9 ||
+					math.Abs(got.EstimateMinimum.RemainingUSD-(wantMinimum-float64(known)/1e6)) > 1e-9 {
+					t.Fatalf("expected a distinct minimum, not a point estimate: %+v", got)
+				}
+			} else if !want {
 				if got.EstimatedTotalUSD != nil || got.UnavailableReason != "unpriced" {
 					t.Fatalf("unsafe fit: %+v", got)
 				}
 				return
 			}
-			if got.EstimateMethod != "clean_delta" || got.EstimatedTotalUSD == nil || math.Abs(*got.EstimatedTotalUSD-1000) > 1e-9 ||
-				got.EstimatedRemainingUSD == nil || math.Abs(*got.EstimatedRemainingUSD-890) > 1e-9 {
+			if mode != "known-spend-exceeds-fit" && (got.EstimateMinimum != nil || got.EstimateMethod != "clean_delta" || got.EstimatedTotalUSD == nil || math.Abs(*got.EstimatedTotalUSD-1000) > 1e-9 ||
+				got.EstimatedRemainingUSD == nil || math.Abs(*got.EstimatedRemainingUSD-890) > 1e-9) {
 				t.Fatalf("clean spans did not recover estimate: %+v", got)
 			}
 			if saved, err := db.GetQuotaEstimate(ctx, a.ID, w.LimitID, w.Role); err != nil || saved != nil {

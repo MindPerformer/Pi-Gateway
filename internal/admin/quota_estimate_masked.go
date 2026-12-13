@@ -58,7 +58,24 @@ func (s *Server) tryQuotaSpendAcrossFailures(ctx context.Context, accountID int6
 		return 0
 	})
 	estimate, _ := fitQuotaSpendMasked(points, calls, excluded)
-	if estimate == nil || !quotaEstimateCoversKnownUsage(cost, window.UsedPercent, estimate.total) {
+	if estimate == nil {
+		return
+	}
+	if !quotaEstimateCoversKnownUsage(cost, window.UsedPercent, estimate.total) {
+		// The clean intervals established a rate, but it cannot explain the
+		// already priced calls. In a covered, subscription-only cycle, show
+		// the floor implied by the known spend and the highest possible used
+		// share. Never reuse it as a calibrated estimate or bill the failure.
+		if cost.UnavailableReason == "unpriced" && cost.Usage != nil &&
+			window.UsedPercent >= quotaEstimateFloor && !quotaHasPaidBalance(report) {
+			share := min(100, window.UsedPercent+1) / 100
+			known := float64(cost.Usage.CostMicros) / 1e6
+			base := float64(usage.BaseCostMicros) / 1e6
+			cost.EstimateMinimum = &quotaEstimateMinimum{
+				TotalUSD: known / share, RemainingUSD: known * (1 - share) / share,
+				BaseTotalUSD: base / share, BaseRemainingUSD: base * (1 - share) / share,
+			}
+		}
 		return
 	}
 	setQuotaEstimate(cost, window.UsedPercent, estimate.total, estimate.base)

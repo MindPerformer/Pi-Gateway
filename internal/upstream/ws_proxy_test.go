@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,16 +27,32 @@ import (
 )
 
 type wsProxyFixture struct {
-	server   *httptest.Server
-	requests chan *http.Request
-	connects atomic.Int32
+	server      *httptest.Server
+	requests    chan *http.Request
+	connects    atomic.Int32
+	firstTunnel chan wsProxyTunnel
+}
+
+type wsProxyTunnel struct {
+	client, target net.Conn
+}
+
+func (f *wsProxyFixture) closeFirstTunnel(t *testing.T) {
+	t.Helper()
+	select {
+	case tunnel := <-f.firstTunnel:
+		_ = tunnel.client.Close()
+		_ = tunnel.target.Close()
+	default:
+		t.Fatal("first CONNECT tunnel was never established")
+	}
 }
 
 // This is a real TCP CONNECT forwarder; it does not terminate the target TLS.
 func newWSProxyFixture(t *testing.T, secure bool, forwardAddr, authority string) *wsProxyFixture {
 	t.Helper()
 	authority = wsProxyFixtureAuthority(t, forwardAddr, authority)
-	fixture := &wsProxyFixture{requests: make(chan *http.Request, 32)}
+	fixture := &wsProxyFixture{requests: make(chan *http.Request, 32), firstTunnel: make(chan wsProxyTunnel, 1)}
 	var handlers sync.WaitGroup
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handlers.Add(1)
@@ -45,7 +62,7 @@ func newWSProxyFixture(t *testing.T, secure bool, forwardAddr, authority string)
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		fixture.connects.Add(1)
+		connect := fixture.connects.Add(1)
 		fixture.requests <- r
 		// The request only selects acceptance, never the network destination.
 		// Each fixture can reach exactly the listener supplied by trusted test setup.
@@ -67,6 +84,9 @@ func newWSProxyFixture(t *testing.T, secure bool, forwardAddr, authority string)
 		defer conn.Close()
 		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
+		}
+		if connect == 1 {
+			fixture.firstTunnel <- wsProxyTunnel{client: conn, target: target}
 		}
 		done := make(chan struct{})
 		go func() {
@@ -392,6 +412,280 @@ func verifyWSHTTPSProxyHandshakeDeadlineAndCancellation(capturedT **testing.T, c
 		}
 		(*capturedT).Cleanup(server.Close)
 		(*capturedTargetURL) = "ws" + strings.TrimPrefix(server.URL, "http")
+	}
+}
+
+func TestWSProxyReuseProbesOnlyPooledTunnels(t *testing.T) {
+	for _, route := range []string{"proxy", "direct"} {
+		t.Run(route, func(t *testing.T) {
+			h := newWSProxyReuseHarness(t, route == "proxy", nil)
+			h.complete(h.req, "r1")
+			h.nextFrame(websocket.TextMessage, 1)
+
+			req := *h.req
+			var pings []string
+			for _, turn := range []struct{ body, parent, input, response string }{
+				{fallbackFullInput, "r1", "two", "r2"},
+				{`{"model":"m","input":["one","answer","two","answer","three"]}`, "r2", "three", "r3"},
+			} {
+				req.Body = []byte(turn.body)
+				h.complete(&req, turn.response)
+				if h.proxy != nil {
+					pings = append(pings, h.nextFrame(websocket.PingMessage, 1).ping)
+				}
+				assertFallbackDelta(t, h.nextFrame(websocket.TextMessage, 1).request, turn.parent, turn.input)
+			}
+			if h.proxy != nil && (pings[0] == "" || pings[1] == "" || pings[0] == pings[1]) {
+				t.Fatalf("probes did not carry distinct nonempty payloads: %q", pings)
+			}
+			h.assertTraffic(1, 3)
+		})
+	}
+}
+
+func TestWSProxyReuseRecoversBeforeCreate(t *testing.T) {
+	for _, failure := range []string{"closed-tunnel", "missing-pong", "wrong-pong"} {
+		t.Run(failure, func(t *testing.T) {
+			h := newWSProxyReuseHarness(t, true, func(ping string) (string, bool) {
+				wrong := "unmatched"
+				if ping == wrong {
+					wrong = "other"
+				}
+				return wrong, failure == "wrong-pong"
+			})
+			h.complete(h.req, "r1")
+			h.nextFrame(websocket.TextMessage, 1)
+			if failure == "closed-tunnel" {
+				h.proxy.closeFirstTunnel(t)
+			} else {
+				// Keep the request deadline well outside the probe deadline so a
+				// timed-out probe can take the normal same-proxy reconnect path.
+				h.client.cfg.ConnectTimeout = 500 * time.Millisecond
+			}
+
+			req := *h.req
+			req.Body = []byte(fallbackFullInput)
+			h.complete(&req, "r2")
+			if failure != "closed-tunnel" {
+				h.nextFrame(websocket.PingMessage, 1)
+			}
+			full := h.nextFrame(websocket.TextMessage, 2).request
+			want := mustDecode(t, []byte(fallbackFullInput))
+			want["type"] = "response.create"
+			if !reflect.DeepEqual(full.body, want) || string(req.Body) != fallbackFullInput {
+				t.Fatalf("replacement sent something other than the complete original request: %+v", full)
+			}
+			h.assertTraffic(2, 2)
+			h.assertParentUnavailable("r1")
+
+			req.Body = []byte(`{"model":"m","input":["one","answer","two","answer","three"]}`)
+			h.complete(&req, "r3")
+			h.nextFrame(websocket.PingMessage, 2)
+			assertFallbackDelta(t, h.nextFrame(websocket.TextMessage, 2).request, "r2", "three")
+			h.assertTraffic(2, 3)
+		})
+	}
+}
+
+func TestWSProxyReuseDoesNotReconnectExplicitParent(t *testing.T) {
+	h := newWSProxyReuseHarness(t, true, nil)
+	h.complete(h.req, "r1")
+	h.nextFrame(websocket.TextMessage, 1)
+
+	req := explicitRequest(t, h.req, "r1", []any{"two"})
+	var err error
+	req.Continuation, err = h.client.ResolveContinuation(h.ctx, req.ClientKeyID, "r1")
+	if err != nil {
+		t.Fatalf("seeded parent should resolve before its tunnel closes: %v", err)
+	}
+	h.proxy.closeFirstTunnel(t)
+	h.assertStreamFailure(h.ctx, req, ErrContinuationUnavailable)
+	h.assertTraffic(1, 1)
+	h.assertParentUnavailable("r1")
+}
+
+func TestWSProxyReuseCancellationBeforeCreate(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	h := newWSProxyReuseHarness(t, true, func(ping string) (string, bool) {
+		cancel() // Cancel after the Ping, before a matching Pong can authorize the write.
+		return ping, true
+	})
+	h.client.cfg.CancelDrainTimeout = 15 * time.Second
+	h.complete(h.req, "r1")
+	h.nextFrame(websocket.TextMessage, 1)
+
+	req := *h.req
+	req.Body = []byte(fallbackFullInput)
+	ctx, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	h.assertStreamFailure(ctx, &req, context.Canceled)
+	h.nextFrame(websocket.PingMessage, 1)
+	h.assertTraffic(1, 1)
+}
+
+type wsProxyReuseFrame struct {
+	kind    int
+	request observedRequest
+	ping    string
+}
+
+type wsProxyReuseHarness struct {
+	t       *testing.T
+	ctx     context.Context
+	client  *Client
+	req     *Request
+	proxy   *wsProxyFixture
+	frames  chan wsProxyReuseFrame
+	dials   atomic.Int64
+	creates atomic.Int64
+	posts   atomic.Int64
+}
+
+func newWSProxyReuseHarness(t *testing.T, proxied bool, firstPong func(ping string) (payload string, send bool)) *wsProxyReuseHarness {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	h := &wsProxyReuseHarness{t: t, ctx: ctx, req: continuationRequest(1, "proxy-probe"), frames: make(chan wsProxyReuseFrame, 16)}
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !websocket.IsWebSocketUpgrade(r) {
+			h.posts.Add(1)
+			http.Error(w, "unexpected SSE request", http.StatusBadRequest)
+			return
+		}
+		if got := r.Header.Get("Authorization"); got != h.req.WSHeaders.Get("Authorization") {
+			t.Errorf("upgrade used wrong account authorization: %q", got)
+		}
+		connection := h.dials.Add(1)
+		socket, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer socket.Close()
+		socket.SetPingHandler(func(ping string) error {
+			h.frames <- wsProxyReuseFrame{kind: websocket.PingMessage, request: observedRequest{connection: connection}, ping: ping}
+			if connection == 1 && firstPong != nil {
+				pong, send := firstPong(ping)
+				if !send {
+					return nil
+				}
+				ping = pong
+			}
+			return socket.WriteControl(websocket.PongMessage, []byte(ping), time.Now().Add(time.Second))
+		})
+		for {
+			var body map[string]any
+			if socket.ReadJSON(&body) != nil {
+				return
+			}
+			create := h.creates.Add(1)
+			h.frames <- wsProxyReuseFrame{kind: websocket.TextMessage, request: observedRequest{connection: connection, body: body}}
+			if socket.WriteJSON(fallbackWireTerminal(fmt.Sprintf("r%d", create), create*10)) != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(target.Close)
+	if proxied {
+		h.proxy = newWSProxyFixture(t, false, target.Listener.Addr().String(), "")
+		h.req.ProxyURL = wsProxyURL(t, h.proxy.server.URL, "proxy-probe-password")
+	}
+	h.client = New(Config{
+		WSURL: "ws" + strings.TrimPrefix(target.URL, "http"), SSEURL: target.URL,
+		Pool: true, ConnectTimeout: 3 * time.Second, IdleTimeout: 15 * time.Second,
+	}, egress.NewFactory(egress.Options{}))
+	t.Cleanup(h.client.Close)
+	return h
+}
+
+func (h *wsProxyReuseHarness) nextFrame(kind int, connection int64) wsProxyReuseFrame {
+	h.t.Helper()
+	select {
+	case frame := <-h.frames:
+		if frame.kind != kind || frame.request.connection != connection {
+			h.t.Fatalf("received wire frame %+v, want kind=%d on socket %d", frame, kind, connection)
+		}
+		return frame
+	default:
+		h.t.Fatalf("missing wire frame kind=%d on socket %d", kind, connection)
+		return wsProxyReuseFrame{}
+	}
+}
+
+func (h *wsProxyReuseHarness) assertTraffic(dials, creates int64) {
+	h.t.Helper()
+	if h.dials.Load() != dials || h.creates.Load() != creates || h.posts.Load() != 0 {
+		h.t.Fatalf("traffic dials/creates/SSE=%d/%d/%d, want %d/%d/0", h.dials.Load(), h.creates.Load(), h.posts.Load(), dials, creates)
+	}
+	if h.proxy != nil {
+		if got := h.proxy.connects.Load(); int64(got) != dials {
+			h.t.Fatalf("CONNECT count=%d, want %d", got, dials)
+		}
+		proxyURL, _ := url.Parse(h.req.ProxyURL)
+		for len(h.proxy.requests) != 0 {
+			if req := <-h.proxy.requests; req.Header.Get("Proxy-Authorization") != egress.BasicAuthHeader(proxyURL) {
+				h.t.Fatal("CONNECT did not preserve proxy authentication")
+			}
+		}
+	}
+	select {
+	case extra := <-h.frames:
+		h.t.Fatalf("unexpected extra wire frame: %+v", extra)
+	default:
+	}
+}
+
+func (h *wsProxyReuseHarness) complete(req *Request, responseID string) {
+	h.t.Helper()
+	result, err, events, sink := h.stream(h.ctx, req)
+	if err != nil || result == nil || result.Transport != "websocket" || result.FallbackFrom != "" {
+		h.t.Fatalf("stream result=%+v err=%v, want WebSocket completion", result, err)
+	}
+	if !reflect.DeepEqual(events, []string{EventResponseCompleted}) ||
+		!reflect.DeepEqual(sink.ids, []string{responseID}) || len(sink.usage) != 1 || !sink.usage[0].HasUsage {
+		h.t.Fatalf("intermediate attempt affected business delivery: events=%v IDs=%v usage=%+v", events, sink.ids, sink.usage)
+	}
+	h.assertCapturedCreates(sink, 1)
+}
+
+func (h *wsProxyReuseHarness) assertStreamFailure(ctx context.Context, req *Request, cause error) {
+	h.t.Helper()
+	_, err, events, sink := h.stream(ctx, req)
+	if !errors.Is(err, cause) || len(events) != 0 || len(sink.ids) != 0 || len(sink.usage) != 0 {
+		h.t.Fatalf("stream error=%v, want %v with no business delivery; events=%v IDs=%v usage=%+v", err, cause, events, sink.ids, sink.usage)
+	}
+	h.assertCapturedCreates(sink, 0)
+}
+
+func (h *wsProxyReuseHarness) stream(ctx context.Context, req *Request) (*StreamResult, error, []string, *fallbackWireSink) {
+	copyReq := *req
+	sink := &fallbackWireSink{}
+	copyReq.Sink = sink
+	var events []string
+	result, err := h.client.Stream(ctx, &copyReq, func(event *Event) error {
+		events = append(events, event.Type)
+		return nil
+	})
+	return result, err, events, sink
+}
+
+func (h *wsProxyReuseHarness) assertCapturedCreates(sink *fallbackWireSink, want int) {
+	h.t.Helper()
+	var got int
+	for _, frame := range sink.frames {
+		if frame.dir == "out" && frame.eventType == "response.create" {
+			got++
+		}
+	}
+	if got != want {
+		h.t.Fatalf("captured %d outgoing response.create frames, want %d", got, want)
+	}
+}
+
+func (h *wsProxyReuseHarness) assertParentUnavailable(id string) {
+	h.t.Helper()
+	if _, err := h.client.ResolveContinuation(h.ctx, h.req.ClientKeyID, id); !errors.Is(err, ErrContinuationUnavailable) {
+		h.t.Fatalf("obsolete parent %q remains resolvable: %v", id, err)
 	}
 }
 

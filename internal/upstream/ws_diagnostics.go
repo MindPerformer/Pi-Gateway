@@ -115,6 +115,8 @@ func (c *Client) emitWSSession(req *Request, d wsSessionDiagnostic, level slog.L
 	switch d.Phase {
 	case "fallback_full":
 		message = "websocket continuation rejected; retrying complete input"
+	case "reconnect":
+		message = "cached websocket failed preflight; reconnecting before sending"
 	case "fallback_sse":
 		message = "websocket transport failed; falling back to SSE"
 	}

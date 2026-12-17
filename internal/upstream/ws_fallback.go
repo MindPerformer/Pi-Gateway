@@ -89,22 +89,21 @@ func (x *wsExchange) observeFullFallback(rejected *wsContinuationRejection) {
 	if x.request.Sink != nil {
 		x.request.Sink.OnFrame("out", "transport", "fallback_full", []byte(rejected.Error()), nil)
 	}
-	if d := x.request.wsDiagnostic; d != nil {
-		d.Attempt++
-		d.ConnectionID, d.ConnectionReused = "", false
-		d.ContinuationMode, d.Reason = "full", "continuation_rejected"
-	}
 }
 
-// reconnect replaces the rejected socket without yielding this request's lane
-// to queued turns. The old watcher has already joined before this is called.
-func (x *wsExchange) reconnect(ctx context.Context) error {
+// reconnect replaces an unusable socket without yielding the lane to queued
+// turns. Neither recovery path may have started a generation on the old socket.
+func (x *wsExchange) reconnect(ctx context.Context, reason string) error {
 	if err := cancelDrainSendError(ctx); err != nil {
 		return err
 	}
-	if err := x.client.pool.reserveReplacement(x.key, x.connection); err != nil {
+	if err := x.client.pool.reserveReplacement(x.key, x.connection, reason); err != nil {
 		return err
 	}
+	d := x.request.wsDiagnostic
+	d.Attempt++
+	d.ConnectionID, d.ConnectionReused = "", false
+	d.ContinuationMode, d.Reason = "full", reason
 	x.result = &StreamResult{Transport: "websocket"}
 	if x.request.Sink != nil {
 		x.request.Sink.OnRequestHeaders(x.client.cfg.WSURL, x.request.WSHeaders)
@@ -114,8 +113,8 @@ func (x *wsExchange) reconnect(ctx context.Context) error {
 		x.result.Status = response.StatusCode
 	}
 	if err != nil {
-		// The previous delta was affirmatively rejected; this replacement has
-		// sent no create. Existing HTTP fallback can still send the full body.
+		// No attempt could have started generation, so existing HTTP fallback
+		// can still send the full body.
 		return &transportError{err: err, transport: "websocket", requestNotSent: true}
 	}
 	conn := newWSConnection(x.request, socket)
@@ -129,10 +128,10 @@ func (x *wsExchange) reconnect(ctx context.Context) error {
 
 // reserveReplacement retires the broken socket and reserves its capacity while
 // keeping the caller's existing lease. A waiter cannot overtake the full retry.
-func (p *wsPool) reserveReplacement(key string, conn *wsConn) error {
+func (p *wsPool) reserveReplacement(key string, conn *wsConn, reason string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.removeReasonLocked(key, conn, "continuation_rejected")
+	p.removeReasonLocked(key, conn, reason)
 	if p.closed {
 		return fmt.Errorf("upstream: pool closed")
 	}

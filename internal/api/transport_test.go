@@ -87,6 +87,19 @@ func TestErrorFromUpstreamAssignsStableTransportCodes(t *testing.T) {
 	}
 }
 
+func TestWSRequestWriteErrorDoesNotExposeTCPDetails(t *testing.T) {
+	err := &upstream.WSRequestWriteError{Cause: errors.New("write tcp 192.0.2.1:443: broken pipe")}
+	got := errorFromUpstream(err)
+	if got.Status != http.StatusBadGateway || got.Code != "upstream_transport_error" {
+		t.Fatalf("unexpected HTTP error: %+v", got)
+	}
+	want := "The upstream WebSocket disconnected while sending the request. The request may have reached upstream."
+	inner := streamErrorPayload(err)["error"].(map[string]any)
+	if got.Message != want || inner["message"] != want || inner["code"] != got.Code {
+		t.Fatalf("unexpected transport messages: HTTP=%q WS=%v", got.Message, inner)
+	}
+}
+
 type timeoutTestError struct{}
 
 func (timeoutTestError) Error() string   { return "timed out" }

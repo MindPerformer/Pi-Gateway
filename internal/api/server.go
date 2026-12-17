@@ -534,6 +534,10 @@ func errorFromUpstream(err error, responseHeaders ...http.Header) (apiErr *apiEr
 		(errors.As(err, &netErr) && netErr.Timeout()) {
 		return &apiError{Status: http.StatusGatewayTimeout, Message: "upstream timed out", Type: "timeout", Code: "upstream_timeout"}
 	}
+	var writeError *upstream.WSRequestWriteError
+	if errors.As(err, &writeError) {
+		return &apiError{Status: http.StatusBadGateway, Type: "upstream_error", Code: "upstream_transport_error", Message: "The upstream WebSocket disconnected while sending the request. The request may have reached upstream."}
+	}
 	return &apiError{Status: http.StatusBadGateway, Message: err.Error(), Type: "upstream_error", Code: "upstream_transport_error"}
 }
 

@@ -73,8 +73,8 @@ func buildWSFrame(body []byte) ([]byte, error) {
 	return frame.MarshalJSON()
 }
 
-// streamWS keeps one pool lease while recovering an explicitly rejected automatic
-// delta with the original complete request. Ambiguous failures are not replayed.
+// streamWS keeps one pool lease while replacing an unusable socket or recovering
+// an explicitly rejected automatic delta. Ambiguous failures are not replayed.
 func (c *Client) streamWS(ctx context.Context, req *Request, onEvent func(*Event) error, usePool bool) (*StreamResult, error) {
 	control, _ := ctx.Value(responseControlKey{}).(*ResponseControl)
 	if control != nil {
@@ -117,28 +117,42 @@ func (c *Client) streamWS(ctx context.Context, req *Request, onEvent func(*Event
 		usePool: usePool, explicit: explicit, result: result, control: control, keep: true}
 	frame := exchange.prepareFrame(fullFrame, reused)
 	defer func() { c.releaseWSConnection(ctx, key, exchange.connection, exchange.keep) }()
-	result, err = exchange.run(ctx, frame)
+	result, err = exchange.run(ctx, frame, reused && req.ProxyURL != "")
+	var probeFailed *wsReuseProbeError
 	var rejected *wsContinuationRejection
-	if !errors.As(err, &rejected) {
+	var reason string
+	switch {
+	case errors.As(err, &probeFailed):
+		if sendErr := cancelDrainSendError(ctx); sendErr != nil {
+			return result, sendErr
+		}
+		if explicit {
+			return result, &ContinuationError{Cause: probeFailed}
+		}
+		reason = "reuse_probe_failed"
+		c.observeWSSession(req, "reconnect", reason, slog.LevelWarn)
+	case errors.As(err, &rejected):
+		if sendErr := cancelDrainSendError(ctx); sendErr != nil {
+			return result, sendErr
+		}
+		reason = "continuation_rejected"
+		exchange.observeFullFallback(rejected)
+	default:
 		return result, err
 	}
-	if err := cancelDrainSendError(ctx); err != nil {
-		return result, err
-	}
-	exchange.observeFullFallback(rejected)
-	if err := exchange.reconnect(ctx); err != nil {
+	if err := exchange.reconnect(ctx, reason); err != nil {
 		c.observeWSFailure(req, "prepare_failed", err)
 		return exchange.result, err
 	}
-	// The original body still contains every history item. Disabling delta for
-	// this one recovery also bounds the operation to at most two creates.
+	// The original body contains the complete history. The replacement must not
+	// send a delta tied to the old socket, or attempt another recovery.
 	exchange.automaticDelta = false
-	return exchange.run(ctx, fullFrame)
+	return exchange.run(ctx, fullFrame, false)
 }
 
 // run owns the watcher for one socket, while streamWS retains the pool lease.
-// Join this watcher before a rejected continuation can replace its connection.
-func (x *wsExchange) run(ctx context.Context, frame []byte) (*StreamResult, error) {
+// Join this watcher before replacing its connection or returning it to the pool.
+func (x *wsExchange) run(ctx context.Context, frame []byte, probe bool) (*StreamResult, error) {
 	conn := x.connection
 	conn.socket.SetReadLimit(maxWSFrameBytes)
 	watchDone := make(chan struct{})
@@ -169,17 +183,93 @@ func (x *wsExchange) run(ctx context.Context, frame []byte) (*StreamResult, erro
 		<-watchExited // Never let a previous request's watcher close a reused socket.
 	}()
 
-	// Record the actual response.create body, including any safe cached delta.
-	x.client.observeWSSession(x.request, "prepared", x.request.wsDiagnostic.Reason, slog.LevelDebug)
-	x.client.observeWSRequest(x.request, frame)
-
-	if err := writeWSRequest(ctx, conn, frame); err != nil {
-		x.client.observeWSFailure(x.request, "write_failed", err)
+	var first *wsRead
+	if probe {
+		var err error
+		first, err = x.probeAndSend(ctx, frame)
+		if err != nil {
+			var probeErr *wsReuseProbeError
+			if errors.As(err, &probeErr) {
+				x.keep = false
+				conn.markDead()
+				x.client.observeWSFailure(x.request, "probe_failed", err)
+			}
+			return x.result, err
+		}
+	} else if err := x.send(ctx, frame); err != nil {
 		return x.result, err
 	}
-	x.client.observeWSSession(x.request, "sent", x.request.wsDiagnostic.Reason, slog.LevelDebug)
+	return x.readLoop(ctx, first)
+}
 
-	return x.readLoop(ctx)
+func (x *wsExchange) send(ctx context.Context, frame []byte) error {
+	if err := x.writeRequest(ctx, frame); err != nil {
+		x.client.observeWSFailure(x.request, "write_failed", err)
+		return err
+	}
+	x.client.observeWSSession(x.request, "sent", x.request.wsDiagnostic.Reason, slog.LevelDebug)
+	return nil
+}
+
+type wsRead struct {
+	messageType int
+	payload     []byte
+	err         error
+}
+
+type wsReuseProbeError struct{ cause error }
+
+func (e *wsReuseProbeError) Error() string {
+	return "upstream: websocket reuse probe: " + e.cause.Error()
+}
+func (e *wsReuseProbeError) Unwrap() error { return e.cause }
+
+// The only reader consumes the Pong and then the first response message in
+// one ReadMessage call. Sending inside the Pong handler avoids a second reader
+// or waiting for a data frame before response.create has been written.
+func (x *wsExchange) probeAndSend(ctx context.Context, frame []byte) (*wsRead, error) {
+	conn := x.connection.socket
+	if err := cancelDrainSendError(ctx); err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(min(2*time.Second, x.client.cfg.ConnectTimeout))
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		return nil, &wsReuseProbeError{cause: err}
+	}
+	payload := newConnectionID()
+	if err := conn.WriteControl(websocket.PingMessage, []byte(payload), deadline); err != nil {
+		return nil, &wsReuseProbeError{cause: err}
+	}
+
+	previousPongHandler := conn.PongHandler()
+	defer conn.SetPongHandler(previousPongHandler)
+	var matched bool
+	var sendErr error
+	conn.SetPongHandler(func(pong string) error {
+		if matched || pong != payload {
+			return previousPongHandler(pong)
+		}
+		matched = true
+		if x.connection.isDead() {
+			sendErr = &wsReuseProbeError{cause: net.ErrClosed}
+			return sendErr
+		}
+		if sendErr = x.send(ctx, frame); sendErr != nil {
+			return sendErr
+		}
+		return conn.SetReadDeadline(time.Now().Add(x.client.cfg.IdleTimeout))
+	})
+	messageType, data, err := conn.ReadMessage()
+	if sendErr != nil {
+		return nil, sendErr
+	}
+	if !matched {
+		if err == nil {
+			err = errors.New("unexpected data before matching pong")
+		}
+		return nil, &wsReuseProbeError{cause: err}
+	}
+	return &wsRead{messageType: messageType, payload: data, err: err}, nil
 }
 
 // dialWS opens a WebSocket connection with the Pi handshake headers, honouring the
@@ -261,7 +351,7 @@ type wsExchange struct {
 	control                          *ResponseControl
 }
 
-func (x *wsExchange) readLoop(ctx context.Context) (*StreamResult, error) {
+func (x *wsExchange) readLoop(ctx context.Context, first *wsRead) (*StreamResult, error) {
 	idle := x.client.cfg.IdleTimeout
 	for {
 		if err := ctx.Err(); err != nil {
@@ -269,9 +359,16 @@ func (x *wsExchange) readLoop(ctx context.Context) (*StreamResult, error) {
 			x.client.observeWSFailure(x.request, "read_failed", err)
 			return x.result, err
 		}
-		_ = x.connection.socket.SetReadDeadline(time.Now().Add(idle))
-
-		messageType, payload, err := x.connection.socket.ReadMessage()
+		var messageType int
+		var payload []byte
+		var err error
+		if first != nil {
+			messageType, payload, err = first.messageType, first.payload, first.err
+			first = nil
+		} else {
+			_ = x.connection.socket.SetReadDeadline(time.Now().Add(idle))
+			messageType, payload, err = x.connection.socket.ReadMessage()
+		}
 		if x.control != nil {
 			x.control.flush(x.request.Sink)
 		}
@@ -618,7 +715,14 @@ func (c *Client) releaseWSConnection(ctx context.Context, key string, conn *wsCo
 	c.pool.discard(key, conn)
 }
 
-func writeWSRequest(ctx context.Context, conn *wsConn, frame []byte) error {
+// WSRequestWriteError means that sending response.create failed and delivery is uncertain.
+type WSRequestWriteError struct{ Cause error }
+
+func (e *WSRequestWriteError) Error() string { return "upstream: ws send: " + e.Cause.Error() }
+func (e *WSRequestWriteError) Unwrap() error { return e.Cause }
+
+func (x *wsExchange) writeRequest(ctx context.Context, frame []byte) error {
+	conn := x.connection
 	if err := conn.socket.SetWriteDeadline(time.Now().Add(StreamWriteTimeout)); err != nil {
 		conn.markDead()
 		return &transportError{err: fmt.Errorf("upstream: ws write deadline: %w", err), transport: "websocket", requestNotSent: true}
@@ -626,11 +730,15 @@ func writeWSRequest(ctx context.Context, conn *wsConn, frame []byte) error {
 	if err := beginWSDrainSend(ctx); err != nil {
 		return &transportError{err: err, transport: "websocket", requestNotSent: true}
 	}
+	// Record the actual response.create attempt only after cancellation has
+	// been checked at the send boundary.
+	x.client.observeWSSession(x.request, "prepared", x.request.wsDiagnostic.Reason, slog.LevelDebug)
+	x.client.observeWSRequest(x.request, frame)
 	// A failed write can still have sent some or all of response.create. From this
 	// point on, requestNotSent must remain false, regardless of observed events.
 	if err := conn.socket.WriteMessage(websocket.TextMessage, frame); err != nil {
 		conn.markDead()
-		return &transportError{err: fmt.Errorf("upstream: ws send: %w", err), transport: "websocket"}
+		return &transportError{err: &WSRequestWriteError{Cause: err}, transport: "websocket"}
 	}
 
 	return nil

@@ -48,7 +48,7 @@ type quotaWindowCost struct {
 	EstimateMethod            string                `json:"estimate_method,omitempty"`
 	PreviousAt                int64                 `json:"previous_at,omitempty"`
 	UnavailableReason         string                `json:"unavailable_reason,omitempty"`
-	// Kept for older clients. Incomplete records never produce a projection.
+	// Partial marks a display-only ratio from recorded spend and the current share.
 	Partial bool `json:"partial"`
 	Unknown bool `json:"unknown"`
 }

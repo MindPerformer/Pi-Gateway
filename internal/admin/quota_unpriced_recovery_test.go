@@ -113,8 +113,8 @@ func TestAccountsWeeklyEstimateUsesIndependentPricedIntervals(t *testing.T) {
 						got.EstimateMethod != "clean_delta" || got.EstimateMinimum != nil || got.UnavailableReason != "" {
 						t.Fatalf("no trustworthy recovered estimate: %+v", got)
 					}
-				} else if got.EstimatedTotalUSD != nil || got.EstimateMinimum != nil || got.UnavailableReason != "unpriced" {
-					t.Fatalf("inadequate evidence fabricated a value: %+v", got)
+				} else {
+					assertObservedQuotaRatio(t, got, known, 24)
 				}
 			}
 			saved, err := db.GetQuotaEstimate(ctx, a.ID, window.LimitID, window.Role)
@@ -122,5 +122,18 @@ func TestAccountsWeeklyEstimateUsesIndependentPricedIntervals(t *testing.T) {
 				t.Fatalf("recovery must not persist an independent historical anchor: %+v (%v)", saved, err)
 			}
 		})
+	}
+}
+
+// Compare the public estimate and provenance, not only whether a number exists.
+func assertObservedQuotaRatio(t *testing.T, got quotaWindowCost, known int64, used float64) {
+	t.Helper()
+	recorded := float64(known) / 1e6
+	whole := recorded / (used / 100)
+	if got.EstimatedTotalUSD == nil || math.Abs(*got.EstimatedTotalUSD-whole) > 1e-9 ||
+		got.EstimatedRemainingUSD == nil || math.Abs(*got.EstimatedRemainingUSD-(whole-recorded)) > 1e-9 ||
+		got.EstimateMethod != "observed_ratio" || got.EstimateSource != "current" || got.EstimateMinimum != nil ||
+		got.UnavailableReason != "" || got.PreviousAt != 0 || !got.Partial {
+		t.Fatalf("expected rough snapshot ratio %.8f: %+v", whole, got)
 	}
 }

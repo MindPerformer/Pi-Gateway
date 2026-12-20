@@ -118,9 +118,7 @@ func TestWeeklyPartialHistoryCarriesAtThreePercentWithoutExtrapolating(t *testin
 		t.Fatal(err)
 	}
 	unsupported := s.buildQuotaWindowCostForReport(ctx, 1, w, nil, reading, reading, token)
-	if unsupported.EstimatedTotalUSD != nil || unsupported.UnavailableReason != "low_usage" {
-		t.Fatalf("a rounded 3%% without trustworthy evidence must not produce a total: %+v", unsupported)
-	}
+	assertObservedQuotaRatio(t, unsupported, 1_000_000, 3)
 
 }
 
@@ -183,8 +181,9 @@ func TestPreviousWeeklyFitUsesPairedHistoricalBuckets(t *testing.T) {
 				if cost.EstimateSource != "history" || cost.EstimatedTotalUSD == nil || *cost.EstimatedTotalUSD != 20 || cost.PreviousAt != start+5*minute {
 					t.Fatalf("expected earlier paired estimate of $20, got %+v", cost)
 				}
-			} else if cost.EstimatedTotalUSD != nil {
-				t.Fatalf("historically dry sibling produced unsafe estimate: %+v", cost)
+			} else {
+				// The dry historical sibling cannot calibrate today's value.
+				assertObservedQuotaRatio(t, cost, 1_000_000, 3)
 			}
 		})
 	}

@@ -13,7 +13,7 @@ import (
 // Don't require either side of an unpriced request to explain a whole cycle.
 // Use clean observed spends and movements on both sides, leaving dirty spans
 // out of the fit. This is never recorded as an independently clean anchor.
-func (s *Server) tryQuotaSpendAcrossGaps(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf int64, allowMinimum bool, cost *quotaWindowCost) {
+func (s *Server) tryQuotaSpendAcrossGaps(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf int64, cost *quotaWindowCost) {
 	if window.LimitID != "codex" || window.UsedPercent >= 100 || report != nil && report.Error != "" {
 		return
 	}
@@ -62,22 +62,6 @@ func (s *Server) tryQuotaSpendAcrossGaps(ctx context.Context, accountID int64, w
 		return
 	}
 	if !quotaEstimateCoversKnownUsage(cost, window.UsedPercent, estimate.total) {
-		// The clean intervals established a rate, but it cannot explain the
-		// already priced calls. In a covered, subscription-only cycle, show
-		// the floor implied by the known spend and the highest possible used
-		// share. Keep this previous failed-usage fallback out of the
-		// newly admitted successful-but-unpriced path: there, a rate
-		// contradicting known spend is insufficient to show a value.
-		if allowMinimum && cost.UnavailableReason == "unpriced" && cost.Usage != nil &&
-			window.UsedPercent >= quotaEstimateFloor && !quotaHasPaidBalance(report) {
-			share := min(100, window.UsedPercent+1) / 100
-			known := float64(cost.Usage.CostMicros) / 1e6
-			base := float64(usage.BaseCostMicros) / 1e6
-			cost.EstimateMinimum = &quotaEstimateMinimum{
-				TotalUSD: known / share, RemainingUSD: known * (1 - share) / share,
-				BaseTotalUSD: base / share, BaseRemainingUSD: base * (1 - share) / share,
-			}
-		}
 		return
 	}
 	setQuotaEstimate(cost, window.UsedPercent, estimate.total, estimate.base)

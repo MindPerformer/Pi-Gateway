@@ -88,6 +88,15 @@ async function checkLocale(locale) {
         assert.equal(amount?.[2], money.money(40))
         assert.ok(!recovered.includes(t('quota.unpricedRequests', {count: 2})))
     }
+    const observedUsage = {...usage, cost_micros: 504521030, unpriced_requests: 1}
+    const observedHTML = await render({usage: observedUsage, windowCost: {
+        ...windowCost, usage: observedUsage, partial: true, estimate_source: 'current', estimate_method: 'observed_ratio',
+        estimated_total_usd: 2102.170958333333, estimated_remaining_usd: 1597.649928333333
+    }})
+    assert.ok(textContent(observedHTML).includes(money.money(2102.17)), observedHTML)
+    assert.ok(observedHTML.includes(t('quota.costObservedRatioHint')))
+    assert.ok(!observedHTML.includes(t('quota.unpricedRequests', {count: 1})))
+    assert.ok(!observedHTML.includes('≥'))
     const minCost = {...windowCost, usage: partial, unavailable_reason: 'unpriced', estimated_total_usd: null, estimated_remaining_usd: null,
         estimated_base_total_usd: null, estimated_base_remaining_usd: null,
         estimate_minimum: {total_usd: 135.129, remaining_usd: 119.029, base_total_usd: 100.019, base_remaining_usd: 88.009}}

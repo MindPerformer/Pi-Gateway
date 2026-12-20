@@ -85,9 +85,10 @@ func TestQuotaViewCacheEarlierSettlementChangesSharedCoverage(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := f.server.buildQuotaView(t.Context(), b)
-	if len(before.WindowCosts) != 2 || before.WindowCosts[1].EstimatedTotalUSD != nil {
-		t.Fatalf("weekly window should lack coverage: %+v", before.WindowCosts)
+	if len(before.WindowCosts) != 2 || before.WindowCosts[1].EstimateMethod != "observed_ratio" {
+		t.Fatalf("weekly window should use its observed data without full coverage: %+v", before.WindowCosts)
 	}
+	known := before.WindowCosts[1].Usage.CostMicros
 	requireQuotaCachePins(t, pins, 1)
 
 	// Another account's earlier settled request makes the retained ledger
@@ -96,8 +97,9 @@ func TestQuotaViewCacheEarlierSettlementChangesSharedCoverage(t *testing.T) {
 	seedAccountCost(t, f.store, accountCostSeed{accountID: a.ID, start: start, completed: start + 1,
 		outcome: "succeeded", sent: "sent", cost: ptr(1000000)})
 	after := f.server.buildQuotaView(t.Context(), b)
-	if len(after.WindowCosts) != 2 || after.WindowCosts[1].EstimatedTotalUSD == nil {
-		t.Fatalf("new global coverage was not observed: %+v", after.WindowCosts)
+	if len(after.WindowCosts) != 2 || after.WindowCosts[1].EstimatedTotalUSD == nil ||
+		after.WindowCosts[1].Partial || after.WindowCosts[1].Usage.CostMicros != known {
+		t.Fatalf("new global coverage did not recalibrate independently of other account spend: %+v", after.WindowCosts)
 	}
 	requireQuotaCachePins(t, pins, 2)
 	f.server.buildQuotaView(t.Context(), b)

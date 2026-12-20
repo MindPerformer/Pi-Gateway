@@ -154,9 +154,9 @@ func TestQuotaCostFitsIncompleteWeeklyHistory(t *testing.T) {
 			s := &Server{store: db}
 			got := s.buildQuotaWindowCost(t.Context(), 1, window, start+4*hour, start+4*hour)
 			if !tc.want {
-				if got.EstimatedTotalUSD != nil {
-					t.Fatalf("short window was fitted: %+v", got)
-				}
+				// No historical fit for a short window; use the same
+				// observed-ratio fallback as sparse weekly windows.
+				assertObservedQuotaRatio(t, got, 4_000_000, window.UsedPercent)
 				return
 			}
 			if got.UnavailableReason != "" || got.EstimatedTotalUSD == nil || *got.EstimatedTotalUSD != 20 || got.EstimatedRemainingUSD == nil || *got.EstimatedRemainingUSD != 12 || got.EstimateMethod != "delta" || got.EstimateSource != "current" {

@@ -137,8 +137,12 @@ func TestAccountsEstimateWithThreeFailedCalls(t *testing.T) {
 				t.Fatalf("usage changed: %+v expected $%f and %d unpriced", got.Usage, float64(wantMicros)/1e6, wantFailures)
 			}
 			if wantMethod == "" {
-				if got.EstimatedTotalUSD != nil {
-					t.Fatalf("unsafe estimate: %+v", got)
+				if mode == "prepaid" {
+					if got.EstimatedTotalUSD != nil || got.UnavailableReason != "credits" {
+						t.Fatalf("mixed paid spend estimated the subscription: %+v", got)
+					}
+				} else {
+					assertObservedQuotaRatio(t, got, wantMicros, w.UsedPercent)
 				}
 				return
 			}

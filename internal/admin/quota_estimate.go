@@ -118,6 +118,10 @@ func (s *Server) buildQuotaWindowCostForReport(ctx context.Context, accountID in
 			s.persistQuotaEstimate(ctx, estimate)
 		}
 	}
+	// Coverage and fit thresholds choose the best source; they do not
+	// suppress a rough value from an otherwise valid current observation.
+	observedFallback := cost.UnavailableReason == "low_usage" || cost.UnavailableReason == "unpriced" ||
+		cost.UnavailableReason == "incomplete_history" || cost.UnavailableReason == "no_usage"
 	if cost.UnavailableReason == "low_usage" || cost.UnavailableReason == "no_usage" {
 		s.carryQuotaEstimate(ctx, accountID, window, &cost)
 		if cost.UnavailableReason == "low_usage" || cost.UnavailableReason == "no_usage" {
@@ -136,7 +140,7 @@ func (s *Server) buildQuotaWindowCostForReport(ctx context.Context, accountID in
 		// simple prefix or tail recovery for it. A masked fit instead
 		// requires independent observed movement outside all dirty spans.
 		if cost.UnavailableReason == "unpriced" || cost.UnavailableReason == "incomplete_history" {
-			s.tryQuotaSpendAcrossGaps(ctx, accountID, window, report, asOf, !unpricedSuccess, &cost)
+			s.tryQuotaSpendAcrossGaps(ctx, accountID, window, report, asOf, &cost)
 		}
 	}
 	if cost.UnavailableReason == "incomplete_history" || cost.UnavailableReason == "credits" {
@@ -145,7 +149,30 @@ func (s *Server) buildQuotaWindowCostForReport(ctx context.Context, accountID in
 		}
 		s.recoverQuotaEstimate(ctx, accountID, window, report, asOf, now, &cost, expectedRefresh...)
 	}
+	if observedFallback && cost.EstimatedTotalUSD == nil && cost.UnavailableReason != "credits" &&
+		(report == nil || report.Error == "") {
+		setObservedQuotaEstimate(&cost, window.UsedPercent)
+	}
 	return cost
+}
+
+// Use only the priced portion of the account's settled, window-aligned
+// spend. Unknown usage stays unknown in the ledger. This rough display
+// value is not independent evidence and must never be saved for rollover.
+func setObservedQuotaEstimate(cost *quotaWindowCost, used float64) {
+	if cost.Usage == nil || cost.Usage.CostMicros <= 0 || used <= 0 || used > 100 ||
+		math.IsNaN(used) || math.IsInf(used, 0) {
+		return
+	}
+	share := used / 100
+	total := float64(cost.Usage.CostMicros) / 1e6 / share
+	base := float64(cost.Usage.BaseCostMicros) / 1e6 / share
+	if math.IsInf(total, 0) || math.IsInf(base, 0) || math.IsNaN(base) {
+		return
+	}
+	setQuotaEstimate(cost, used, total, base)
+	cost.EstimateSource, cost.EstimateMethod, cost.UnavailableReason = "current", "observed_ratio", ""
+	cost.Partial = true
 }
 
 // Revalue a genuinely observed, fully priced prefix before the failed calls.

@@ -91,7 +91,7 @@ func TestQuotaCostUnavailableAndZero(t *testing.T) {
 		{"unknown price", "unpriced", 25, nil, true, asOf, asOf, start + 18_000_000, 18000},
 		{"no history", "incomplete_history", 25, nil, false, asOf, asOf, start + 18_000_000, 18000},
 		{"zero percent", "low_usage", 0, ptr(10), true, asOf, asOf, start + 18_000_000, 18000},
-		{"small percent", "low_usage", 4.99, ptr(10), true, asOf, asOf, start + 18_000_000, 18000},
+		{"small percent", "", 4.99, ptr(10), true, asOf, asOf, start + 18_000_000, 18000},
 		{"invalid percent", "no_consumption", math.NaN(), ptr(10), true, asOf, asOf, start + 18_000_000, 18000},
 		{"expired", "expired", 25, ptr(10), true, asOf, start + 18_000_000, start + 18_000_000, 18000},
 		{"missing timestamp", "missing_snapshot", 25, ptr(10), true, 0, asOf, start + 18_000_000, 18000},
@@ -116,6 +116,9 @@ func TestQuotaCostUnavailableAndZero(t *testing.T) {
 			reportTestFailure(t, tc.want != "" && (got.EstimatedTotalUSD != nil || got.EstimatedRemainingUSD != nil), func() {
 				t.Fatalf("unexpected estimate: %+v", got)
 			})
+			if tc.name == "small percent" {
+				assertObservedQuotaRatio(t, got, 10, tc.percent)
+			}
 			reportTestFailure(t, tc.name == "exhausted" && (got.EstimatedRemainingUSD == nil || *got.EstimatedRemainingUSD != 0), func() {
 				t.Fatal("exhausted quota must have zero remaining value")
 			})
@@ -123,7 +126,7 @@ func TestQuotaCostUnavailableAndZero(t *testing.T) {
 	}
 }
 
-func TestQuotaCostDoesNotProjectIncompleteUsage(t *testing.T) {
+func TestQuotaCostProjectsKnownSpendWithoutPricingUnknownUsage(t *testing.T) {
 	db := newAdminTestStore(t)
 	const start int64 = 1_800_000_000_000
 	const asOf = start + 3_600_000
@@ -131,9 +134,10 @@ func TestQuotaCostDoesNotProjectIncompleteUsage(t *testing.T) {
 	seedAccountCost(t, db, accountCostSeed{accountID: 1, start: start + 200, completed: start + 300, cost: nil, outcome: "succeeded", sent: "sent"})
 	s := &Server{store: db}
 	got := s.buildQuotaWindowCost(t.Context(), 1, quota.Window{LimitID: "codex", Role: "secondary", UsedPercent: 25, ResetAt: start + 604800000, WindowSeconds: 604800}, asOf, asOf+1000)
-	reportTestFailure(t, got.UnavailableReason != "unpriced" || got.Usage.UnpricedRequests != 1 || got.EstimatedTotalUSD != nil || got.EstimatedRemainingUSD != nil || got.Partial, func() {
-		t.Fatalf("incomplete usage produced an estimate: %+v", got)
-	})
+	if got.Usage == nil || got.Usage.UnpricedRequests != 1 || got.Usage.CostMicros != 10_000_000 {
+		t.Fatalf("unknown usage changed the recorded spend: %+v", got.Usage)
+	}
+	assertObservedQuotaRatio(t, got, 10_000_000, 25)
 }
 
 func TestQuotaCostSnapshotTimestampAndModelLedger(t *testing.T) {

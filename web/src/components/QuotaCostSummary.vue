@@ -15,6 +15,7 @@ const recorded = computed(() => {
  const micros = basis.value === 'base' ? props.usage.base_cost_micros : props.usage.cost_micros
  return micros == null ? null : micros / 1e6
 })
+const fromObservedRatio = computed(() => props.windowCost?.estimate_method === 'observed_ratio')
 const fromCleanDelta = computed(() => props.windowCost?.estimate_method === 'clean_delta')
 const estimateAvailable = computed(() => !unknown.value || props.windowCost?.estimate_source === 'history' || fromCleanDelta.value)
 const estimated = computed(() => !estimateAvailable.value ? null : basis.value === 'base' && props.windowCost?.estimated_base_total_usd !== undefined ? props.windowCost.estimated_base_total_usd : props.windowCost?.estimated_total_usd)
@@ -42,7 +43,7 @@ const hint = computed(() => [
  props.windowCost ? `${t('quota.estimatedTotal')}: ${money(displayTotal.value)}` : '',
  props.windowCost ? `${t('quota.estimatedRemaining')}: ${money(displayRemaining.value)}` : '',
  t(basis.value === 'base' ? 'quota.baseCostHint' : props.windowCost ? 'quota.windowCostHint' : 'quota.costHint'),
- props.windowCost ? t(minimum.value ? 'quota.costConservativeEstimateHint' : 'quota.costEstimateHint') : '',
+ props.windowCost ? t(fromObservedRatio.value ? 'quota.costObservedRatioHint' : minimum.value ? 'quota.costConservativeEstimateHint' : 'quota.costEstimateHint') : '',
  props.windowCost?.as_of ? t('quota.costAsOf', { time: formatTime(props.windowCost.as_of) }) : '',
  !minimum.value && props.windowCost?.unavailable_reason && reasons[props.windowCost.unavailable_reason] ? t(reasons[props.windowCost.unavailable_reason]!) : '',
  props.windowCost?.estimate_source === 'history' ? t('quota.costHistoryHint') : '',

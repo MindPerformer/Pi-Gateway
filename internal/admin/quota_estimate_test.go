@@ -94,15 +94,16 @@ func TestQuotaCostPricesLegacyUsageWithoutCacheBreakdown(t *testing.T) {
 	}
 }
 
-func TestQuotaCostRequiresGlobalLogCoverage(t *testing.T) {
+func TestQuotaCostUsesCoverageToChooseEstimateMethod(t *testing.T) {
 	const start int64 = 1_800_000_000_000
 	db := newAdminTestStore(t)
 	s := &Server{store: db}
 	window := quota.Window{LimitID: "codex", Role: "primary", UsedPercent: 25, ResetAt: start + 18000000, WindowSeconds: 18000}
 	seedAccountCost(t, db, accountCostSeed{accountID: 1, start: start + 100, completed: start + 101, cost: ptr(1000000), outcome: "succeeded", sent: "sent"})
 	got := s.buildQuotaWindowCost(t.Context(), 1, window, start+1000, start+1000)
-	if got.UnavailableReason != "incomplete_history" || got.EstimatedTotalUSD != nil {
-		t.Fatalf("late log estimated the window: %+v", got)
+	assertObservedQuotaRatio(t, got, 1_000_000, 25)
+	if previous, err := db.GetQuotaEstimate(t.Context(), 1, window.LimitID, window.Role); err != nil || previous != nil {
+		t.Fatalf("partial window became a historical anchor: %+v (%v)", previous, err)
 	}
 	// It is the gateway's log lifetime, not this account's first call, that
 	// establishes whether the entire window could have been observed.
@@ -125,9 +126,7 @@ func TestQuotaCostCarriesOnlyAcrossReset(t *testing.T) {
 	}
 	window.UsedPercent = 2
 	same := s.buildQuotaWindowCost(t.Context(), 1, window, start+2000, start+2000)
-	if same.EstimatedTotalUSD != nil || same.UnavailableReason != "low_usage" {
-		t.Fatalf("old reading of same cycle was carried: %+v", same)
-	}
+	assertObservedQuotaRatio(t, same, 10_000_000, 2)
 	window.ResetAt += 18000000
 	// A new server uses the persisted estimate, with its origin visible.
 	s = &Server{store: db}

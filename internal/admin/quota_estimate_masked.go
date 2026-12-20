@@ -10,10 +10,10 @@ import (
 	"pi-gateway/internal/store"
 )
 
-// Don't require either side of an unpriced failure to explain a whole cycle.
+// Don't require either side of an unpriced request to explain a whole cycle.
 // Use clean observed spends and movements on both sides, leaving dirty spans
 // out of the fit. This is never recorded as an independently clean anchor.
-func (s *Server) tryQuotaSpendAcrossFailures(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf int64, cost *quotaWindowCost) {
+func (s *Server) tryQuotaSpendAcrossGaps(ctx context.Context, accountID int64, window quota.Window, report *quota.Report, asOf int64, cost *quotaWindowCost) {
 	if window.LimitID != "codex" || window.UsedPercent >= 100 || report != nil && report.Error != "" {
 		return
 	}
@@ -44,10 +44,6 @@ func (s *Server) tryQuotaSpendAcrossFailures(ctx context.Context, accountID int6
 	if quotaSpendReadingsWhy(points) != "" {
 		return
 	}
-	excluded := failedQuotaIntervals(points, calls)
-	if excluded == nil {
-		return
-	}
 	slices.SortFunc(calls, func(a, b quotaSpendCall) int {
 		if a.at < b.at {
 			return -1
@@ -57,25 +53,15 @@ func (s *Server) tryQuotaSpendAcrossFailures(ctx context.Context, accountID int6
 		}
 		return 0
 	})
+	excluded := uncertainQuotaIntervals(points, calls)
+	if excluded == nil {
+		return
+	}
 	estimate, _ := fitQuotaSpendMasked(points, calls, excluded)
 	if estimate == nil {
 		return
 	}
 	if !quotaEstimateCoversKnownUsage(cost, window.UsedPercent, estimate.total) {
-		// The clean intervals established a rate, but it cannot explain the
-		// already priced calls. In a covered, subscription-only cycle, show
-		// the floor implied by the known spend and the highest possible used
-		// share. Never reuse it as a calibrated estimate or bill the failure.
-		if cost.UnavailableReason == "unpriced" && cost.Usage != nil &&
-			window.UsedPercent >= quotaEstimateFloor && !quotaHasPaidBalance(report) {
-			share := min(100, window.UsedPercent+1) / 100
-			known := float64(cost.Usage.CostMicros) / 1e6
-			base := float64(usage.BaseCostMicros) / 1e6
-			cost.EstimateMinimum = &quotaEstimateMinimum{
-				TotalUSD: known / share, RemainingUSD: known * (1 - share) / share,
-				BaseTotalUSD: base / share, BaseRemainingUSD: base * (1 - share) / share,
-			}
-		}
 		return
 	}
 	setQuotaEstimate(cost, window.UsedPercent, estimate.total, estimate.base)
@@ -96,10 +82,11 @@ func cleanQuotaReadingSuffix(points []store.QuotaReading, current store.QuotaRea
 	return points
 }
 
-// Mark every interval touched by an unpriced call, plus the next observed
-// increase. Integer quota readings can stay flat even if the failed call
-// consumed part of a quota point, which can show up at the next increase.
-func failedQuotaIntervals(points []store.QuotaReading, calls []quotaSpendCall) []bool {
+// Mask usage that cannot be paired with one observed interval. Even priced
+// calls crossing a reading cannot be assigned wholly to their start interval.
+// Include the next observed rise: a flat integer reading can hide consumption
+// that shows up at the next increase.
+func uncertainQuotaIntervals(points []store.QuotaReading, calls []quotaSpendCall) []bool {
 	n := len(points)
 	nextRise, changes := make([]int, n), make([]int, n+1)
 	next := n - 1
@@ -109,13 +96,21 @@ func failedQuotaIntervals(points []store.QuotaReading, calls []quotaSpendCall) [
 			next = i
 		}
 	}
-	masked := false
+	masked, start := false, 0
+	// Calls are sorted by start time. A moving reading cursor avoids a
+	// binary search for every normally settled request in a busy account.
 	for _, call := range calls {
 		end := max(call.at, call.completed)
-		if call.priced || end < points[0].At || call.at > points[n-1].At {
+		if end < points[0].At || call.at > points[n-1].At {
 			continue
 		}
-		from := max(1, sort.Search(n, func(i int) bool { return points[i].At >= call.at }))
+		for points[start].At < call.at {
+			start++
+		}
+		if call.priced && end <= points[start].At {
+			continue
+		}
+		from := max(1, start)
 		to := min(n-1, sort.Search(n, func(i int) bool { return points[i].At >= end }))
 		changes[from]++
 		changes[nextRise[max(from, to)]+1]--

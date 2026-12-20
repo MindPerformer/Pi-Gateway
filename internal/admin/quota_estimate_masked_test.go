@@ -88,21 +88,11 @@ func TestAccountsWeeklyEstimateAcrossCancelledUsage(t *testing.T) {
 			if got.Usage == nil || got.Usage.UnpricedRequests != wantUnknown || got.Usage.CostMicros != known {
 				t.Fatalf("ledger changed: %+v", got.Usage)
 			}
-			if mode == "known-spend-exceeds-fit" {
-				wantMinimum := float64(known) / 1e6 / 0.12
-				if got.EstimatedTotalUSD != nil || got.EstimatedRemainingUSD != nil || got.EstimateMinimum == nil || got.UnavailableReason != "unpriced" ||
-					math.Abs(got.EstimateMinimum.TotalUSD-wantMinimum) > 1e-9 ||
-					math.Abs(got.EstimateMinimum.RemainingUSD-(wantMinimum-float64(known)/1e6)) > 1e-9 {
-					t.Fatalf("expected a distinct minimum, not a point estimate: %+v", got)
-				}
-			} else if !want {
-				if got.EstimatedTotalUSD != nil || got.UnavailableReason != "unpriced" {
-					t.Fatalf("unsafe fit: %+v", got)
-				}
-				return
-			}
-			if mode != "known-spend-exceeds-fit" && (got.EstimateMinimum != nil || got.EstimateMethod != "clean_delta" || got.EstimatedTotalUSD == nil || math.Abs(*got.EstimatedTotalUSD-1000) > 1e-9 ||
-				got.EstimatedRemainingUSD == nil || math.Abs(*got.EstimatedRemainingUSD-890) > 1e-9) {
+			if mode == "known-spend-exceeds-fit" || !want {
+				assertObservedQuotaRatio(t, got, known, w.UsedPercent)
+			} else if got.EstimateMinimum != nil || got.EstimateMethod != "clean_delta" || got.EstimatedTotalUSD == nil ||
+				math.Abs(*got.EstimatedTotalUSD-1000) > 1e-9 || got.EstimatedRemainingUSD == nil ||
+				math.Abs(*got.EstimatedRemainingUSD-890) > 1e-9 {
 				t.Fatalf("clean spans did not recover estimate: %+v", got)
 			}
 			if saved, err := db.GetQuotaEstimate(ctx, a.ID, w.LimitID, w.Role); err != nil || saved != nil {

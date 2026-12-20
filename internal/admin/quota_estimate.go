@@ -127,11 +127,16 @@ func (s *Server) buildQuotaWindowCostForReport(ctx context.Context, accountID in
 	// A strictly observed tail can be calibrated without full-cycle coverage.
 	// Prefer it to the generic fit and never save a fit around unpriced calls
 	// as new rollover evidence.
-	if (cost.UnavailableReason == "unpriced" || cost.UnavailableReason == "incomplete_history") &&
-		!unpricedSuccess && firstUnpriced > 0 && lastUnpricedSettlement < asOf {
-		s.tryQuotaSpendSince(ctx, accountID, window, report, asOf, now, lastUnpricedSettlement, &cost)
+	if (cost.UnavailableReason == "unpriced" || cost.UnavailableReason == "incomplete_history") && firstUnpriced > 0 {
+		if !unpricedSuccess && lastUnpricedSettlement < asOf {
+			s.tryQuotaSpendSince(ctx, accountID, window, report, asOf, now, lastUnpricedSettlement, &cost)
+		}
+		// Only the tail needs a reading after the last unknown settlement.
+		// A successful unpriced call can consume quota, so do not use the
+		// simple prefix or tail recovery for it. A masked fit instead
+		// requires independent observed movement outside all dirty spans.
 		if cost.UnavailableReason == "unpriced" || cost.UnavailableReason == "incomplete_history" {
-			s.tryQuotaSpendAcrossFailures(ctx, accountID, window, report, asOf, &cost)
+			s.tryQuotaSpendAcrossGaps(ctx, accountID, window, report, asOf, !unpricedSuccess, &cost)
 		}
 	}
 	if cost.UnavailableReason == "incomplete_history" || cost.UnavailableReason == "credits" {

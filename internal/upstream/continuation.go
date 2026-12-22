@@ -2,7 +2,9 @@ package upstream
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"io"
 
 	"pi-gateway/internal/codexbridge"
 	"pi-gateway/internal/piwire"
@@ -20,73 +22,109 @@ type wsContinuation struct {
 	lastResponseItems []any
 	lastResponseID    string
 	codexBridge       codexbridge.Profile
-	// Pooled baselines retain serialized arrays, not decoded object graphs.
-	// This makes the retained byte budget independent of JSON map overhead.
-	encodedInput         []byte
+	// The full previous input can contain tens of MiB of inline media. Store
+	// only its canonical ordered digest and item count; keep generated output
+	// separately because some clients legitimately strip response metadata.
+	inputDigest          [sha256.Size]byte
+	inputCount           int
 	encodedResponseItems []byte
 }
 
-// size counts the complete retained JSON baseline; a caller must discard the
-// entire baseline on overflow rather than retain a prefix that might miscompare.
+// digestInput fingerprints each complete item, including image bytes, opaque
+// tool payloads and numbers. Encode terminates each value with a newline,
+// which cannot occur unescaped within a compact JSON value.
+func digestInput(items []any) ([sha256.Size]byte, bool) {
+	h := sha256.New()
+	enc := json.NewEncoder(h)
+	for _, item := range items {
+		if enc.Encode(item) != nil {
+			return [sha256.Size]byte{}, false
+		}
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum, true
+}
+
 func (c *wsContinuation) size() int64 {
-	if c.encodedInput != nil {
-		return int64(len(c.bodyExceptInput) + len(c.encodedInput) + len(c.encodedResponseItems) + len(c.lastResponseID))
+	if c.encodedResponseItems == nil {
+		digest, ok := digestInput(c.lastInput)
+		output, err := json.Marshal(c.lastResponseItems)
+		if !ok || err != nil {
+			return 1 << 62 // Never publish a partial fingerprint.
+		}
+		c.inputCount, c.inputDigest, c.encodedResponseItems = len(c.lastInput), digest, output
+		c.lastInput, c.lastResponseItems = nil, nil
 	}
-	input, err := json.Marshal(c.lastInput)
-	if err != nil {
-		return 1 << 62
-	}
-	output, err := json.Marshal(c.lastResponseItems)
-	if err != nil {
-		return 1 << 62
-	}
-	c.encodedInput, c.encodedResponseItems = input, output
-	c.lastInput, c.lastResponseItems = nil, nil
-	return int64(len(c.bodyExceptInput) + len(input) + len(output) + len(c.lastResponseID))
+	return int64(len(c.bodyExceptInput) + len(c.inputDigest) + 8 + len(c.encodedResponseItems) + len(c.lastResponseID))
 }
 
-// bodyExceptInput compares inference options in a stable order. Per-turn client
-// metadata and HTTP-only stream options do not change the conversation. They
-// stay in the actual request; only this comparison view omits them.
-func bodyExceptInput(body []byte) ([]byte, []any, bool) {
+func decodeContinuationBody(body []byte) (map[string]any, bool) {
 	var decoded map[string]any
-	if err := json.Unmarshal(body, &decoded); err != nil {
-		return nil, nil, false
+	d := json.NewDecoder(bytes.NewReader(body))
+	// Do not round opaque payload integers (e.g. different IDs above 2^53)
+	// into an apparently identical history or change a new item's value.
+	d.UseNumber()
+	if d.Decode(&decoded) != nil || decoded == nil || d.Decode(new(any)) != io.EOF {
+		return nil, false
 	}
-	input, _ := decoded["input"].([]any)
-	delete(decoded, "input")
-	delete(decoded, "previous_response_id")
-	delete(decoded, "client_metadata")
-	delete(decoded, "stream_options")
-	raw, err := piwire.MarshalWithPreferredOrder(decoded)
-	if err != nil {
-		return nil, nil, false
-	}
-	return raw, input, true
+	return decoded, true
 }
 
-// inputDelta returns the items beyond the cached baseline
-// (previous input followed by the previous response's items), or nil when the new
-// input is not an extension of that baseline.
+func bodyExceptInput(body []byte) ([]byte, []any, bool) {
+	decoded, ok := decodeContinuationBody(body)
+	if !ok {
+		return nil, nil, false
+	}
+	return continuationShape(decoded)
+}
+
+func continuationShape(decoded map[string]any) ([]byte, []any, bool) {
+	input, ok := decoded["input"].([]any)
+	if !ok {
+		return nil, nil, false // A scalar or absent input is not an empty prefix.
+	}
+	options := make(map[string]any, len(decoded))
+	for k, v := range decoded {
+		switch k {
+		case "input", "previous_response_id", "client_metadata", "stream_options":
+		default:
+			options[k] = v
+		}
+	}
+	raw, err := piwire.MarshalWithPreferredOrder(options)
+	return raw, input, err == nil
+}
+
+// Only the upstream-generated output may match its known response-metadata
+// projection. The earlier request prefix itself must be semantically identical.
 func inputDelta(input []any, cont *wsContinuation) []any {
-	lastInput, lastOutput := cont.lastInput, cont.lastResponseItems
-	if cont.encodedInput != nil {
-		if json.Unmarshal(cont.encodedInput, &lastInput) != nil || json.Unmarshal(cont.encodedResponseItems, &lastOutput) != nil {
+	output := cont.lastResponseItems
+	count, want := cont.inputCount, cont.inputDigest
+	if cont.encodedResponseItems == nil {
+		var ok bool
+		count = len(cont.lastInput)
+		want, ok = digestInput(cont.lastInput)
+		if !ok {
+			return nil
+		}
+	} else {
+		d := json.NewDecoder(bytes.NewReader(cont.encodedResponseItems))
+		d.UseNumber()
+		if d.Decode(&output) != nil {
 			return nil
 		}
 	}
-	baseline := make([]any, 0, len(lastInput)+len(lastOutput))
-	baseline = append(baseline, lastInput...)
-	baseline = append(baseline, lastOutput...)
-
-	if len(input) < len(baseline) {
+	if len(input) < count || len(input)-count < len(output) {
 		return nil
 	}
-	for i := range baseline {
-		current, previous := input[i], baseline[i]
+	got, ok := digestInput(input[:count])
+	if !ok || got != want {
+		return nil
+	}
+	for i, previous := range output {
+		current := input[count+i]
 		if cont.codexBridge.Enabled() {
-			// Canonical only projects registered bridge identities and empty markers.
-			// The request and raw upstream baseline must remain untouched.
 			current = codexbridge.Canonical(current, cont.codexBridge)
 			previous = codexbridge.Canonical(previous, cont.codexBridge)
 		}
@@ -94,7 +132,7 @@ func inputDelta(input []any, cont *wsContinuation) []any {
 			return nil
 		}
 	}
-	return input[len(baseline):]
+	return input[count+len(output):]
 }
 
 // comparableResponseItem handles clients that rebuild generated items without
@@ -184,16 +222,16 @@ func buildDeltaBodyWithReason(body []byte, cont *wsContinuation, profiles ...cod
 	if reason := deltaBaselineReason(cont, profile); reason != "" {
 		return nil, reason
 	}
-	exceptInput, input, ok := bodyExceptInput(body)
+	original, ok := decodeContinuationBody(body)
+	if !ok {
+		return nil, "invalid_body"
+	}
+	exceptInput, input, ok := continuationShape(original)
 	if !ok {
 		return nil, "invalid_body"
 	}
 	if !bytes.Equal(exceptInput, cont.bodyExceptInput) {
 		return nil, "options_mismatch"
-	}
-	var original map[string]any
-	if err := json.Unmarshal(body, &original); err != nil {
-		return nil, "invalid_body"
 	}
 	if previous, present := original["previous_response_id"]; present && previous != nil {
 		// Explicit continuation is already incremental. Never strip its prefix,
@@ -204,7 +242,7 @@ func buildDeltaBodyWithReason(body []byte, cont *wsContinuation, profiles ...cod
 	if delta == nil {
 		return nil, "history_mismatch"
 	}
-	return marshalDeltaBody(body, cont.lastResponseID, delta)
+	return marshalDeltaBody(original, cont.lastResponseID, delta)
 }
 
 func deltaBaselineReason(cont *wsContinuation, profile codexbridge.Profile) string {
@@ -217,11 +255,7 @@ func deltaBaselineReason(cont *wsContinuation, profile codexbridge.Profile) stri
 	return ""
 }
 
-func marshalDeltaBody(body []byte, previous string, delta []any) ([]byte, string) {
-	var decoded map[string]any
-	if err := json.Unmarshal(body, &decoded); err != nil {
-		return nil, "invalid_body"
-	}
+func marshalDeltaBody(decoded map[string]any, previous string, delta []any) ([]byte, string) {
 	decoded["previous_response_id"] = previous
 	decoded["input"] = delta
 	out, err := piwire.MarshalWithPreferredOrder(decoded)
@@ -234,15 +268,16 @@ func marshalDeltaBody(body []byte, previous string, delta []any) ([]byte, string
 // responseItemsFromTerminal extracts the assistant items a completed response
 // produced, excluding tool-output items (matching Pi's continuation state).
 // nil means the output is unknown; a non-nil empty slice confirms empty output.
-func responseItemsFromTerminal(event map[string]any) []any {
-	response, ok := event["response"].(map[string]any)
-	if !ok {
+func responseItemsFromTerminal(raw []byte) []any {
+	// Decode only output and keep exact JSON numbers, independent of the
+	// general-purpose event map used for stream delivery and usage reporting.
+	var event struct{ Response struct{ Output []any } }
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	if d.Decode(&event) != nil || event.Response.Output == nil {
 		return nil
 	}
-	output, ok := response["output"].([]any)
-	if !ok {
-		return nil
-	}
+	output := event.Response.Output
 	items := make([]any, 0, len(output))
 	for _, raw := range output {
 		if item, ok := raw.(map[string]any); ok {

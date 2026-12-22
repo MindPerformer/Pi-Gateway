@@ -101,6 +101,7 @@ upstream:
 
   # Reuse WebSocket connections across turns for the same session + account.
   websocket_pool: true
+  # Retained baseline bytes (not wire upload size): prior input digest + options/output.
   # Bounded local continuation baselines and pool capacity. Environment overrides:
   # PI_GATEWAY_UPSTREAM_WEBSOCKET_MAX_BASELINE_BYTES / MAX_TOTAL_BASELINE_BYTES /
   # MAX_POOL_CONNECTIONS (each with PI_GATEWAY_UPSTREAM_WEBSOCKET_).

@@ -37,6 +37,7 @@ type wsSessionDiagnostic struct {
 	PoolKeyFP        string `json:"pool_key_fp"`
 	PoolScopeSource  string `json:"pool_scope_source"`
 	ConnectionID     string `json:"connection_id"`
+	HistoryDecision  string `json:"history_decision,omitempty"`
 	ErrorCode        string `json:"error_code,omitempty"`
 	CloseCode        int    `json:"close_code,omitempty"`
 	HTTPStatus       int    `json:"http_status,omitempty"`
@@ -91,7 +92,7 @@ func (d wsSessionDiagnostic) attrs() []slog.Attr {
 		slog.String("client_transport", d.ClientTransport), slog.String("session_scope_fp", d.SessionScopeFP),
 		slog.String("identity_fp", d.IdentityFP), slog.String("pool_key_fp", d.PoolKeyFP),
 		slog.String("pool_scope_source", d.PoolScopeSource), slog.String("connection_id", d.ConnectionID),
-		slog.String("error_code", d.ErrorCode), slog.Int("close_code", d.CloseCode), slog.Int("http_status", d.HTTPStatus),
+		slog.String("history_decision", d.HistoryDecision), slog.String("error_code", d.ErrorCode), slog.Int("close_code", d.CloseCode), slog.Int("http_status", d.HTTPStatus),
 	}
 }
 
@@ -143,6 +144,9 @@ func (c *Client) observeWSFailure(req *Request, phase string, err error) {
 }
 
 func wsDiagnosticFailure(d wsSessionDiagnostic, phase string, err error) wsSessionDiagnostic {
+	if phase == "probe_failed" {
+		d.HistoryDecision = d.Reason
+	}
 	d.Phase, d.Reason = phase, wsDiagnosticErrorReason(err)
 	d.ErrorCode = wsDiagnosticErrorCode(err)
 	var failure *FailureError

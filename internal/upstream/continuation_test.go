@@ -191,7 +191,7 @@ func TestResponseItemsFromTerminal(t *testing.T) {
 			},
 		},
 	}
-	items := responseItemsFromTerminal(event)
+	items := responseItemsFromTerminal(mustJSON(t, event))
 	reportTestFailure(t, len(items) != 2, func() {
 		t.Fatalf("items = %d, want 2", len(items))
 	})

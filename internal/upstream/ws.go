@@ -224,52 +224,101 @@ func (e *wsReuseProbeError) Error() string {
 }
 func (e *wsReuseProbeError) Unwrap() error { return e.cause }
 
-// The only reader consumes the Pong and then the first response message in
-// one ReadMessage call. Sending inside the Pong handler avoids a second reader
-// or waiting for a data frame before response.create has been written.
+// While probing there is exactly one socket reader. Do not set a short read
+// deadline: Gorilla cannot recover from a read timeout even on a live socket.
+// A confirmed read/write failure before create remains safely reconnectable.
 func (x *wsExchange) probeAndSend(ctx context.Context, frame []byte) (*wsRead, error) {
 	conn := x.connection.socket
 	if err := cancelDrainSendError(ctx); err != nil {
 		return nil, err
 	}
-	deadline := time.Now().Add(min(2*time.Second, x.client.cfg.ConnectTimeout))
-	if err := conn.SetReadDeadline(deadline); err != nil {
+	wait := min(2*time.Second, x.client.cfg.ConnectTimeout)
+	if err := conn.SetReadDeadline(time.Time{}); err != nil {
 		return nil, &wsReuseProbeError{cause: err}
 	}
 	payload := newConnectionID()
-	if err := conn.WriteControl(websocket.PingMessage, []byte(payload), deadline); err != nil {
+	if err := conn.WriteControl(websocket.PingMessage, []byte(payload), time.Now().Add(wait)); err != nil {
 		return nil, &wsReuseProbeError{cause: err}
 	}
 
-	previousPongHandler := conn.PongHandler()
-	defer conn.SetPongHandler(previousPongHandler)
-	var matched bool
-	var sendErr error
-	conn.SetPongHandler(func(pong string) error {
-		if matched || pong != payload {
-			return previousPongHandler(pong)
+	pong := make(chan struct{}, 1)
+	prev := conn.PongHandler()
+	conn.SetPongHandler(func(v string) error {
+		if v != payload {
+			return prev(v)
 		}
-		matched = true
-		if x.connection.isDead() {
-			sendErr = &wsReuseProbeError{cause: net.ErrClosed}
-			return sendErr
+		select {
+		case pong <- struct{}{}:
+		default:
 		}
-		if sendErr = x.send(ctx, frame); sendErr != nil {
-			return sendErr
-		}
-		return conn.SetReadDeadline(time.Now().Add(x.client.cfg.IdleTimeout))
+		return nil
 	})
-	messageType, data, err := conn.ReadMessage()
-	if sendErr != nil {
-		return nil, sendErr
-	}
-	if !matched {
-		if err == nil {
-			err = errors.New("unexpected data before matching pong")
+	first := make(chan wsRead, 1)
+	joined := make(chan struct{})
+	go func() {
+		defer close(joined)
+		mt, data, err := conn.ReadMessage()
+		first <- wsRead{mt, data, err}
+	}()
+	received := false
+	defer func() {
+		if !received {
+			x.keep = false
+			x.connection.markDead()
+			_ = conn.Close() // Release the sole reader on every early return.
 		}
-		return nil, &wsReuseProbeError{cause: err}
+		<-joined
+		conn.SetPongHandler(prev)
+	}()
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	preCreateError := func(r wsRead) error {
+		if r.err == nil {
+			r.err = errors.New("unexpected data before response.create")
+		}
+		return &wsReuseProbeError{cause: r.err}
 	}
-	return &wsRead{messageType: messageType, payload: data, err: err}, nil
+	select {
+	case r := <-first:
+		received = true
+		return nil, preCreateError(r)
+	case <-pong:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		if !x.automaticDelta {
+			return nil, &wsReuseProbeError{cause: context.DeadlineExceeded}
+		}
+		// No Pong is inconclusive. An exact, connection-bound automatic
+		// delta can be sent once on this socket; never replay on an
+		// ambiguous write/read failure. No history is sent on a new socket.
+		x.client.observeWSSession(x.request, "probe_inconclusive", "pong_timeout", slog.LevelDebug)
+	}
+	select {
+	case r := <-first:
+		received = true
+		return nil, preCreateError(r)
+	default:
+	}
+	if x.connection.isDead() {
+		return nil, &wsReuseProbeError{cause: net.ErrClosed}
+	}
+	if err := x.send(ctx, frame); err != nil {
+		return nil, err
+	}
+	// The first response timeout starts after writing even on slow uploads.
+	idle := time.NewTimer(x.client.cfg.IdleTimeout)
+	defer idle.Stop()
+	select {
+	case r := <-first:
+		received = true
+		return &r, nil
+	case <-idle.C:
+		return &wsRead{err: context.DeadlineExceeded}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // dialWS opens a WebSocket connection with the Pi handshake headers, honouring the
@@ -398,8 +447,6 @@ func (x *wsExchange) readLoop(ctx context.Context, first *wsRead) (*StreamResult
 }
 
 func (x *wsExchange) processEvent(ctx context.Context, event *Event, messageType int) (bool, error) {
-	// Client protocol restoration may replace event.Data in the callback. Keep
-	// the original upstream object for the next turn's continuation baseline.
 	decoded := event.Data
 	failure := FailureFromEvent(event)
 	if x.canRecoverContinuation(ctx, event, failure) {
@@ -410,7 +457,12 @@ func (x *wsExchange) processEvent(ctx context.Context, event *Event, messageType
 	x.observeEvent(ctx, event, failure, responseID, messageType)
 	ready := x.readyToCommit(ctx, event, failure, responseID)
 	var record *session.Record
+	var output []any
 	if ready {
+		if x.usePool && !x.explicit && x.client.cfg.Pool {
+			// Capture original output before delivery can restore or replace event.Data.
+			output = responseItemsFromTerminal(event.Raw)
+		}
 		record = x.client.completedRecord(x.request, x.connection, x.key, responseID)
 		// Bound the shared write before terminal delivery. A late shared record
 		// alone can never pass the live socket's post-callback ready check.
@@ -422,7 +474,7 @@ func (x *wsExchange) processEvent(ctx context.Context, event *Event, messageType
 	x.emitted = true
 	done := IsTerminal(event.Type)
 	if done {
-		x.finishTerminal(ctx, ready, responseID, decoded, record)
+		x.finishTerminal(ctx, ready, responseID, output, record)
 	}
 	return done, nil
 }
@@ -493,11 +545,11 @@ func (x *wsExchange) observeEvent(ctx context.Context, event *Event, failure err
 	}
 }
 
-func (x *wsExchange) finishTerminal(ctx context.Context, ready bool, responseID string, decoded map[string]any, record *session.Record) {
+func (x *wsExchange) finishTerminal(ctx context.Context, ready bool, responseID string, output []any, record *session.Record) {
 	if ready && ctx.Err() == nil && !cancelDrainAbandoned(ctx) && !x.connection.isDead() {
 		// Only a successfully delivered terminal may advance local readiness.
 		x.connection.lastResponseID = responseID
-		baseline, size, reason := x.terminalBaseline(responseID, decoded)
+		baseline, size, reason := x.terminalBaseline(responseID, output)
 		retention := x.client.pool.setBaselineWithReason(x.key, x.connection, baseline, size, record)
 		if baseline != nil {
 			reason = retention
@@ -511,7 +563,7 @@ func (x *wsExchange) finishTerminal(ctx context.Context, ready bool, responseID 
 	}
 }
 
-func (x *wsExchange) terminalBaseline(responseID string, decoded map[string]any) (*wsContinuation, int64, string) {
+func (x *wsExchange) terminalBaseline(responseID string, output []any) (*wsContinuation, int64, string) {
 	// Explicit input is already a delta, not a full-history baseline. An unknown
 	// output must never become an empty baseline and cause assistant items to replay.
 	switch {
@@ -521,10 +573,7 @@ func (x *wsExchange) terminalBaseline(responseID string, decoded map[string]any)
 		return nil, 0, "explicit_parent"
 	case !x.client.cfg.Pool:
 		return nil, 0, "pool_disabled"
-	case int64(len(x.request.Body)) > x.client.cfg.MaxBaselineBytes:
-		return nil, 0, "baseline_too_large"
 	}
-	output := responseItemsFromTerminal(decoded)
 	if output == nil {
 		return nil, 0, "unknown_output"
 	}

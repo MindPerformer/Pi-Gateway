@@ -444,46 +444,55 @@ func TestWSProxyReuseProbesOnlyPooledTunnels(t *testing.T) {
 }
 
 func TestWSProxyReuseRecoversBeforeCreate(t *testing.T) {
-	for _, failure := range []string{"closed-tunnel", "missing-pong", "wrong-pong"} {
-		t.Run(failure, func(t *testing.T) {
-			h := newWSProxyReuseHarness(t, true, func(ping string) (string, bool) {
-				wrong := "unmatched"
-				if ping == wrong {
-					wrong = "other"
+	h := newWSProxyReuseHarness(t, true, nil)
+	h.complete(h.req, "r1")
+	h.nextFrame(websocket.TextMessage, 1)
+	h.proxy.closeFirstTunnel(t)
+	req := *h.req
+	req.Body = []byte(fallbackFullInput)
+	h.complete(&req, "r2")
+	full := h.nextFrame(websocket.TextMessage, 2).request
+	want := mustDecode(t, []byte(fallbackFullInput))
+	want["type"] = "response.create"
+	if !reflect.DeepEqual(full.body, want) {
+		t.Fatal("replacement did not send full input")
+	}
+	h.assertTraffic(2, 2)
+	h.assertParentUnavailable("r1")
+	req.Body = []byte(`{"model":"m","input":["one","answer","two","answer","three"]}`)
+	h.complete(&req, "r3")
+	h.nextFrame(websocket.PingMessage, 2)
+	assertFallbackDelta(t, h.nextFrame(websocket.TextMessage, 2).request, "r2", "three")
+	h.assertTraffic(2, 3)
+}
+
+func TestWSProxyReuseInconclusivePong(t *testing.T) {
+	for _, wrongPong := range []bool{false, true} {
+		for _, changed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("wrong=%t/changed=%t", wrongPong, changed), func(t *testing.T) {
+				h := newWSProxyReuseHarness(t, true, func(string) (string, bool) { return "wrong", wrongPong })
+				h.client.cfg.ConnectTimeout = 100 * time.Millisecond
+				h.complete(h.req, "r1")
+				h.nextFrame(websocket.TextMessage, 1)
+				req := *h.req
+				req.Body = []byte(fallbackFullInput)
+				if changed {
+					req.Body = []byte(`{"model":"m","input":["changed","answer","two"]}`)
 				}
-				return wrong, failure == "wrong-pong"
-			})
-			h.complete(h.req, "r1")
-			h.nextFrame(websocket.TextMessage, 1)
-			if failure == "closed-tunnel" {
-				h.proxy.closeFirstTunnel(t)
-			} else {
-				// Keep the request deadline well outside the probe deadline so a
-				// timed-out probe can take the normal same-proxy reconnect path.
-				h.client.cfg.ConnectTimeout = 500 * time.Millisecond
-			}
-
-			req := *h.req
-			req.Body = []byte(fallbackFullInput)
-			h.complete(&req, "r2")
-			if failure != "closed-tunnel" {
+				h.complete(&req, "r2")
 				h.nextFrame(websocket.PingMessage, 1)
-			}
-			full := h.nextFrame(websocket.TextMessage, 2).request
-			want := mustDecode(t, []byte(fallbackFullInput))
-			want["type"] = "response.create"
-			if !reflect.DeepEqual(full.body, want) || string(req.Body) != fallbackFullInput {
-				t.Fatalf("replacement sent something other than the complete original request: %+v", full)
-			}
-			h.assertTraffic(2, 2)
-			h.assertParentUnavailable("r1")
-
-			req.Body = []byte(`{"model":"m","input":["one","answer","two","answer","three"]}`)
-			h.complete(&req, "r3")
-			h.nextFrame(websocket.PingMessage, 2)
-			assertFallbackDelta(t, h.nextFrame(websocket.TextMessage, 2).request, "r2", "three")
-			h.assertTraffic(2, 3)
-		})
+				if !changed {
+					assertFallbackDelta(t, h.nextFrame(websocket.TextMessage, 1).request, "r1", "two")
+					h.assertTraffic(1, 2)
+				} else {
+					full := h.nextFrame(websocket.TextMessage, 2).request.body
+					if _, ok := full["previous_response_id"]; ok || !jsonEqual(full["input"], []any{"changed", "answer", "two"}) {
+						t.Fatal("changed prefix was suppressed")
+					}
+					h.assertTraffic(2, 2)
+				}
+			})
+		}
 	}
 }
 
@@ -603,7 +612,7 @@ func (h *wsProxyReuseHarness) nextFrame(kind int, connection int64) wsProxyReuse
 	select {
 	case frame := <-h.frames:
 		if frame.kind != kind || frame.request.connection != connection {
-			h.t.Fatalf("received wire frame %+v, want kind=%d on socket %d", frame, kind, connection)
+			h.t.Fatalf("received kind=%d on socket %d, want kind=%d on socket %d", frame.kind, frame.request.connection, kind, connection)
 		}
 		return frame
 	default:

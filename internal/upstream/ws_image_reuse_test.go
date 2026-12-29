@@ -99,13 +99,13 @@ func TestHistoricalInputDigestRejectsSemanticChanges(t *testing.T) {
 	c.size()
 	for _, p := range [][2]string{{"QUJD", "QUJE"}, {"auto", "high"}, {"input-id", "edited-id"}, {"9007199254740992", "9007199254740993"}, {`,"annotations":[]`, ""}} {
 		changed := bytes.Replace(first, []byte(p[0]), []byte(p[1]), 1)
-		if _, why := buildDeltaBodyWithReason(changed, c); why != "history_mismatch" {
+		if _, why := buildDeltaBodyWithReason(changed, c); why != "input_prefix_mismatch" {
 			t.Fatalf("changed %q matched: %s", p[0], why)
 		}
 	}
 	reordered := append([]any(nil), input...)
 	reordered[0], reordered[1] = reordered[1], reordered[0]
-	if _, why := buildDeltaBodyWithReason(mustJSON(t, map[string]any{"model": "m", "input": reordered}), c); why != "history_mismatch" {
+	if _, why := buildDeltaBodyWithReason(mustJSON(t, map[string]any{"model": "m", "input": reordered}), c); why != "input_prefix_mismatch" {
 		t.Fatal("reordered history matched")
 	}
 	for _, raw := range []string{`{"model":"m","input":"not a list"}`, `{"model":"m","input":null}`, `{"model":"m","input":[]}{}`} {

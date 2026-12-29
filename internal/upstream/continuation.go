@@ -98,7 +98,7 @@ func continuationShape(decoded map[string]any) ([]byte, []any, bool) {
 
 // Only the upstream-generated output may match its known response-metadata
 // projection. The earlier request prefix itself must be semantically identical.
-func inputDelta(input []any, cont *wsContinuation) []any {
+func inputDelta(input []any, cont *wsContinuation) ([]any, string) {
 	output := cont.lastResponseItems
 	count, want := cont.inputCount, cont.inputDigest
 	if cont.encodedResponseItems == nil {
@@ -106,21 +106,21 @@ func inputDelta(input []any, cont *wsContinuation) []any {
 		count = len(cont.lastInput)
 		want, ok = digestInput(cont.lastInput)
 		if !ok {
-			return nil
+			return nil, "baseline_invalid"
 		}
 	} else {
 		d := json.NewDecoder(bytes.NewReader(cont.encodedResponseItems))
 		d.UseNumber()
 		if d.Decode(&output) != nil {
-			return nil
+			return nil, "baseline_invalid"
 		}
 	}
 	if len(input) < count || len(input)-count < len(output) {
-		return nil
+		return nil, "history_length_mismatch"
 	}
 	got, ok := digestInput(input[:count])
 	if !ok || got != want {
-		return nil
+		return nil, "input_prefix_mismatch"
 	}
 	for i, previous := range output {
 		current := input[count+i]
@@ -128,11 +128,91 @@ func inputDelta(input []any, cont *wsContinuation) []any {
 			current = codexbridge.Canonical(current, cont.codexBridge)
 			previous = codexbridge.Canonical(previous, cont.codexBridge)
 		}
-		if !jsonEqual(current, previous) && !jsonEqual(comparableResponseItem(current), comparableResponseItem(previous)) {
-			return nil
+		if !generatedResponseItemsMatch(current, previous) {
+			return nil, "generated_output_mismatch"
 		}
 	}
-	return input[count+len(output):]
+	return input[count+len(output):], ""
+}
+
+// A client may replay generated items without the response's bookkeeping.
+// This comparison is directional: only known fields omitted by the client
+// are projected out of the prior output, never fields added or changed by it.
+func generatedResponseItemsMatch(current, previous any) bool {
+	if jsonEqual(current, previous) {
+		return true
+	}
+	old, oldOK := previous.(map[string]any)
+	next, nextOK := current.(map[string]any)
+	if !oldOK || !nextOK {
+		return false
+	}
+	switch old["type"] {
+	case "message", "reasoning", "function_call", "custom_tool_call":
+	default:
+		return false
+	}
+	if old["type"] != next["type"] {
+		return false
+	}
+	oldView := comparableResponseItem(old).(map[string]any)
+	nextView := comparableResponseItem(next)
+	const passthroughKey = "internal_chat_message_metadata_passthrough"
+	passthrough, _ := old[passthroughKey].(map[string]any)
+	turnID, _ := passthrough["turn_id"].(string)
+	for _, key := range []string{"metadata", passthroughKey} {
+		before, had := old[key]
+		after, has := next[key]
+		if has {
+			// Preserve the existing treatment of absent/null/empty-list fields,
+			// but never accept a changed populated object.
+			if (!had || omittedResponseMetadata(key, before)) && omittedResponseMetadata(key, after) {
+				continue
+			}
+			if !had || !jsonEqual(before, after) {
+				return false
+			}
+			continue
+		}
+		if !had || omittedResponseMetadata(key, before) {
+			continue
+		}
+		switch key {
+		case "metadata":
+			// The observed server output duplicates turn_id in both fields.
+			// Unknown application metadata must still match exactly.
+			meta, _ := before.(map[string]any)
+			if turnID == "" || len(meta) != 1 || meta["turn_id"] != turnID {
+				return false
+			}
+		case passthroughKey:
+			if !knownTurnPassthrough(passthrough, turnID) {
+				return false
+			}
+		}
+		delete(oldView, key)
+	}
+	return jsonEqual(nextView, oldView)
+}
+
+// Accept only the known server-owned turn identifier and optional timestamp.
+// Do not suppress arbitrary fields from the passthrough object.
+func knownTurnPassthrough(value map[string]any, turnID string) bool {
+	if turnID == "" {
+		return false
+	}
+	if len(value) == 1 {
+		return true
+	}
+	if len(value) != 2 {
+		return false
+	}
+	switch value["create_time"].(type) {
+	case json.Number, float64:
+		return true
+	default:
+		return false
+	}
 }
 
 // comparableResponseItem handles clients that rebuild generated items without
@@ -238,9 +318,9 @@ func buildDeltaBodyWithReason(body []byte, cont *wsContinuation, profiles ...cod
 		// even when it happens to equal part of the previous complete input.
 		return nil, "explicit_parent"
 	}
-	delta := inputDelta(input, cont)
-	if delta == nil {
-		return nil, "history_mismatch"
+	delta, reason := inputDelta(input, cont)
+	if reason != "" {
+		return nil, reason
 	}
 	return marshalDeltaBody(original, cont.lastResponseID, delta)
 }

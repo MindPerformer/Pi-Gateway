@@ -223,6 +223,11 @@ func gatewayAwait(t *testing.T, check func() bool, description string) {
 
 func gatewayHTTP(t *testing.T, h *testHarness, body map[string]any, headers ...http.Header) (int, []byte) {
 	t.Helper()
+	return gatewayHTTPWithTimeout(t, h, body, 5*time.Second, headers...)
+}
+
+func gatewayHTTPWithTimeout(t *testing.T, h *testHarness, body map[string]any, timeout time.Duration, headers ...http.Header) (int, []byte) {
+	t.Helper()
 	raw, err := json.Marshal(body)
 	reportTestFailure(t, err != nil, func() {
 		t.Fatal(err)
@@ -238,7 +243,7 @@ func gatewayHTTP(t *testing.T, h *testHarness, body map[string]any, headers ...h
 			req.Header[name] = append([]string(nil), values...)
 		}
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: timeout}
 	resp, err := client.Do(req)
 	reportTestFailure(t, err != nil, func() {
 		t.Fatal(err)

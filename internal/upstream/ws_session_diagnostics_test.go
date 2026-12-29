@@ -93,7 +93,7 @@ func assertReusedFullSessionDiagnostic(t *testing.T, change string) {
 		body["instructions"] = "private-instructions-do-not-log"
 	} else {
 		body["input"] = []any{"private-history-do-not-log", "answer", "two"}
-		reason = "history_mismatch"
+		reason = "input_prefix_mismatch"
 	}
 	req.Body = mustJSON(t, body)
 	req.RequestID, req.SessionSource = "gateway-request-2", "session_id"

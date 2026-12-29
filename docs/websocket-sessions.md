@@ -106,7 +106,10 @@ completed 不会提前解除这种取消传播。
 | `matched` | 历史与参数匹配，可发送自动增量 |
 | `no_baseline` | 找到连接，但没有自动增量基线 |
 | `options_mismatch` | 模型、指令、工具或其他推理参数发生变化 |
-| `history_mismatch` | 当前历史不是之前 input 与 output 的前缀扩展 |
+| `history_length_mismatch` | 当前历史短于之前 input 与 output 总项数 |
+| `input_prefix_mismatch` | 旧请求的 input 前缀内容或顺序不同 |
+| `generated_output_mismatch` | 上轮生成的 output 内容不同，或含无法安全省略的元数据 |
+| `baseline_invalid` | 保留的基线不可解析 |
 | `profile_mismatch` | 请求与旧基线的协议转换配置不兼容 |
 | `unknown_output` | 终态没有可用的完整 output，无法建立基线 |
 | `baseline_too_large`、`baseline_budget_exceeded` | 基线超过单条或总保留预算 |

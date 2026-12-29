@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -42,7 +43,9 @@ func TestSSEWebSocketContinuationTurnMetadata(t *testing.T) {
 			var expected []any
 			for turn := 1; turn <= 3; turn++ {
 				body := sseReuseRequest(history)
-				status, payload := gatewayHTTP(t, h, body)
+				// Race-instrumented JSON encoding of the multi-MiB history can
+				// exceed the default five-second test-only HTTP deadline.
+				status, payload := gatewayHTTPWithTimeout(t, h, body, 30*time.Second)
 				if status != http.StatusOK {
 					t.Fatalf("turn %d: status=%d", turn, status)
 				}
